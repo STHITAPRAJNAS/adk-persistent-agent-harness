@@ -1,0 +1,66 @@
+{
+  "domain_id": "fintech_secops",
+  "title": "FinTech Cross-Border Settlement & SecOps Domain Group",
+  "description": "Governed domain capability boundary for FX settlement reconciliation, CVE threat triage, and PCI-DSS/SOX compliance verification.",
+  "ontology_pack_id": "persistent_agent_ops@1.0.0",
+  "domain_instructions": "Use Decimal(ROUND_HALF_EVEN) for monetary calculations, enforce constant-time hmac.compare_digest on webhook signatures, and obtain compliance_auditor_a2a sign-off before goal completion.",
+  "strict_boundary": true,
+  "allowed_skills": [
+    "fintech_settlement_hotfix",
+    "incident_triage",
+    "release_governance"
+  ],
+  "a2a_agents": [
+    {
+      "agent_name": "threat_research_a2a",
+      "description": "Remote A2A specialist for CVE-2026-4412 & FinReg FX threat analysis",
+      "agent_card_url": "http://threat-research-a2a.adk-harness.svc.cluster.local/.well-known/agent-card.json",
+      "skills": ["cve_analysis", "finreg_guidance"],
+      "timeout_seconds": 60.0,
+      "max_hop_budget": 3
+    },
+    {
+      "agent_name": "compliance_auditor_a2a",
+      "description": "Remote A2A specialist for PCI-DSS 4.0 and SOX 404 settlement attestation",
+      "agent_card_url": "http://compliance-auditor-a2a.adk-harness.svc.cluster.local/.well-known/agent-card.json",
+      "skills": ["pci_dss_4", "sox_404_attestation"],
+      "timeout_seconds": 60.0,
+      "max_hop_budget": 3
+    }
+  ],
+  "mcp_servers": [
+    {
+      "server_name": "web_intel_mcp",
+      "description": "Governed BM25 CVE & regulatory intelligence MCP service",
+      "transport": "streamable_http",
+      "endpoint_url": "http://web-intel-mcp.adk-harness.svc.cluster.local/mcp/",
+      "allowed_tools": ["web_search", "fetch_web_page", "extract_technical_requirements"],
+      "timeout_seconds": 15.0
+    },
+    {
+      "server_name": "telemetry_db_mcp",
+      "description": "Read-only settlement ledger & replay alert telemetry MCP service",
+      "transport": "streamable_http",
+      "endpoint_url": "http://telemetry-db-mcp.adk-harness.svc.cluster.local/mcp/",
+      "allowed_tools": ["query_settlement_drift_summary", "query_recent_replay_alerts"],
+      "timeout_seconds": 15.0
+    },
+    {
+      "server_name": "repo_index_mcp",
+      "description": "Static Python AST symbol & vulnerability audit MCP service",
+      "transport": "streamable_http",
+      "endpoint_url": "http://repo-index-mcp.adk-harness.svc.cluster.local/mcp/",
+      "allowed_tools": ["index_workspace_symbols", "scan_python_ast_risks"],
+      "timeout_seconds": 15.0
+    }
+  ],
+  "schedules": [
+    {
+      "name": "fintech-hourly-settlement-heartbeat",
+      "trigger_kind": "HEARTBEAT",
+      "interval_seconds": 3600.0,
+      "prompt_payload": "__heartbeat__",
+      "quiet_if_noop": true
+    }
+  ]
+}

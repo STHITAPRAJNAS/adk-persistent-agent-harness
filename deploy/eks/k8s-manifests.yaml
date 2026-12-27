@@ -1,0 +1,269 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: adk-harness
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: adk-harness-sa
+  namespace: adk-harness
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/adk-persistent-harness-irsa
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adk-harness-config
+  namespace: adk-harness
+data:
+  HARNESS_APP_NAME: "enterprise_domain_orchestrator"
+  HARNESS_BACKEND: "postgres"
+  HARNESS_EXECUTION_MODE: "hybrid"
+  HARNESS_PERMISSION_POLICY: "strict_enterprise"
+  HARNESS_LOG_FORMAT: "json"
+  HARNESS_SKILLS_DIRS: "/app/skills"
+  HARNESS_WORKSPACE_ROOT: "/workspace"
+  HARNESS_DOMAIN_BUNDLES: "/app/domains/fintech_secops_domain.json"
+---
+# Populate via AWS Secrets Manager + ExternalSecrets Operator or Secrets Store CSI Driver in production
+apiVersion: v1
+kind: Secret
+metadata:
+  name: adk-harness-secrets
+  namespace: adk-harness
+type: Opaque
+stringData:
+  HARNESS_POSTGRES_DSN: "postgresql://harness_app:REPLACE_VIA_EXTERNAL_SECRET@aurora-pg.cluster-example.us-east-1.rds.amazonaws.com:5432/adk_harness?sslmode=require"
+  HARNESS_JWT_SECRET: "REPLACE_WITH_32_BYTE_HIGH_ENTROPY_SECRET_FROM_AWS_SM"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adk-harness-api
+  namespace: adk-harness
+  labels:
+    app.kubernetes.io/name: adk-persistent-harness
+    app.kubernetes.io/component: api
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: adk-persistent-harness
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: adk-persistent-harness
+        app.kubernetes.io/component: api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: adk-harness-sa
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: harness-api
+          image: 111122223333.dkr.ecr.us-east-1.amazonaws.com/adk-persistent-harness:0.4.0
+          args:
+            - "serve"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8000"
+            - "--component-role"
+            - "api"
+            - "--strict-policy"
+            - "--json-logs"
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: adk-harness-config
+            - secretRef:
+                name: adk-harness-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              exec:
+                command: ["python", "-c", "import time; time.sleep(5)"]
+          volumeMounts:
+            - name: tmp-vol
+              mountPath: /tmp
+            - name: workspace-vol
+              mountPath: /workspace
+      volumes:
+        - name: tmp-vol
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: workspace-vol
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adk-harness-worker
+  namespace: adk-harness
+  labels:
+    app.kubernetes.io/name: adk-persistent-harness
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: adk-persistent-harness
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: adk-persistent-harness
+        app.kubernetes.io/component: worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8001"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: adk-harness-sa
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: harness-worker
+          image: 111122223333.dkr.ecr.us-east-1.amazonaws.com/adk-persistent-harness:0.4.0
+          args:
+            - "serve"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8001"
+            - "--component-role"
+            - "worker"
+            - "--strict-policy"
+            - "--json-logs"
+          ports:
+            - name: metrics
+              containerPort: 8001
+          envFrom:
+            - configMapRef:
+                name: adk-harness-config
+            - secretRef:
+                name: adk-harness-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "384Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          volumeMounts:
+            - name: tmp-vol
+              mountPath: /tmp
+            - name: workspace-vol
+              mountPath: /workspace
+      volumes:
+        - name: tmp-vol
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: workspace-vol
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: adk-harness-api-pdb
+  namespace: adk-harness
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: adk-persistent-harness
+      app.kubernetes.io/component: api
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: adk-harness-api-hpa
+  namespace: adk-harness
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: adk-harness-api
+  minReplicas: 3
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: adk-harness-api
+  namespace: adk-harness
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: adk-persistent-harness
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -1,0 +1,85 @@
+{
+  "family": "adk-persistent-agent-harness",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "2048",
+  "executionRoleArn": "arn:aws:iam::111122223333:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::111122223333:role/adkPersistentHarnessTaskRole",
+  "volumes": [
+    { "name": "tmp_scratch" },
+    { "name": "workspace_scratch" }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "harness-api",
+      "image": "111122223333.dkr.ecr.us-east-1.amazonaws.com/adk-persistent-harness:0.4.0",
+      "essential": true,
+      "user": "10001:10001",
+      "readonlyRootFilesystem": true,
+      "stopTimeout": 30,
+      "command": [
+        "serve",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--component-role",
+        "all",
+        "--strict-policy",
+        "--json-logs"
+      ],
+      "portMappings": [
+        {
+          "containerPort": 8000,
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        { "name": "HARNESS_APP_NAME", "value": "enterprise_domain_orchestrator" },
+        { "name": "HARNESS_BACKEND", "value": "postgres" },
+        { "name": "HARNESS_EXECUTION_MODE", "value": "hybrid" },
+        { "name": "HARNESS_PERMISSION_POLICY", "value": "strict_enterprise" },
+        { "name": "HARNESS_LOG_FORMAT", "value": "json" },
+        { "name": "HARNESS_DOMAIN_BUNDLES", "value": "/app/domains/fintech_secops_domain.json" }
+      ],
+      "secrets": [
+        {
+          "name": "HARNESS_POSTGRES_DSN",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:adk-harness/prod/postgres-dsn"
+        },
+        {
+          "name": "HARNESS_JWT_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:adk-harness/prod/jwt-secret"
+        }
+      ],
+      "mountPoints": [
+        { "sourceVolume": "tmp_scratch", "containerPath": "/tmp", "readOnly": false },
+        { "sourceVolume": "workspace_scratch", "containerPath": "/workspace", "readOnly": false }
+      ],
+      "linuxParameters": {
+        "capabilities": {
+          "drop": ["ALL"]
+        }
+      },
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/livez', timeout=3).read()\" || exit 1"
+        ],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 15
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/adk-persistent-agent-harness",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "harness"
+        }
+      }
+    }
+  ]
+}

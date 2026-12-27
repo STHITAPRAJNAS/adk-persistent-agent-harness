@@ -1,0 +1,72 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-harness_local_dev_pw}
+      POSTGRES_DB: adk_harness
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harness -d adk_harness"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  harness-api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /workspace:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HARNESS_APP_NAME: enterprise_domain_orchestrator
+      HARNESS_BACKEND: postgres
+      HARNESS_POSTGRES_DSN: postgresql://harness:${POSTGRES_PASSWORD:-harness_local_dev_pw}@postgres:5432/adk_harness
+      HARNESS_COMPONENT_ROLE: api
+      HARNESS_PERMISSION_POLICY: strict_enterprise
+      HARNESS_LOG_FORMAT: json
+      HARNESS_JWT_SECRET: ${HARNESS_JWT_SECRET:-change-me-local-compose-jwt-secret-32b}
+      HARNESS_DOMAIN_BUNDLES: /app/domains/fintech_secops_domain.json
+    command: ["serve", "--host", "0.0.0.0", "--port", "8000", "--component-role", "api", "--strict-policy", "--json-logs"]
+    ports:
+      - "8000:8000"
+
+  harness-worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /workspace:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HARNESS_APP_NAME: enterprise_domain_orchestrator
+      HARNESS_BACKEND: postgres
+      HARNESS_POSTGRES_DSN: postgresql://harness:${POSTGRES_PASSWORD:-harness_local_dev_pw}@postgres:5432/adk_harness
+      HARNESS_COMPONENT_ROLE: worker
+      HARNESS_PERMISSION_POLICY: strict_enterprise
+      HARNESS_LOG_FORMAT: json
+      HARNESS_JWT_SECRET: ${HARNESS_JWT_SECRET:-change-me-local-compose-jwt-secret-32b}
+    command: ["serve", "--host", "0.0.0.0", "--port", "8001", "--component-role", "worker", "--strict-policy", "--json-logs"]
+
+volumes:
+  pgdata:
