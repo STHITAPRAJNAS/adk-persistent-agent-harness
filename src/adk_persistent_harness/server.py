@@ -135,6 +135,7 @@ class RegisterA2aRequest(BaseModel):
     rpc_url: str | None = None
     skills: list[str] = Field(default_factory=list)
     auth_header_env: str | None = None
+    allow_internal_http: bool = False
     timeout_seconds: float = 120.0
     max_hop_budget: int = 4
 
@@ -206,7 +207,7 @@ def create_harness_fastapi_app(
     so RBAC, sandbox policies, tenant isolation, and lifecycle invariants match ADK tools 1:1.
     """
     mcp_subapp = (
-        harness.mcp_orchestrator.build_streamable_http_app(path="/")
+        harness.mcp_orchestrator.build_streamable_http_app(path="/", host=a2a_host)
         if mount_mcp_orchestrator
         else None
     )
@@ -243,7 +244,7 @@ def create_harness_fastapi_app(
 
     app = FastAPI(
         title=f"ADK Persistent Agent Harness ({harness.app_name})",
-        version="0.4.0",
+        version="0.5.0",
         lifespan=_lifespan,
     )
     if mcp_subapp is not None:
@@ -285,37 +286,70 @@ def create_harness_fastapi_app(
                     media_type="application/json",
                 )
 
+        req_path = request.url.path
+        is_mcp_path = req_path.startswith("/mcp")
+        is_a2a_path = req_path.startswith("/a2a")
+        is_a2a_public_card = (
+            is_a2a_path
+            and request.method == "GET"
+            and req_path.endswith(("/.well-known/agent-card.json", "/.well-known/agent.json"))
+        )
+
         if (
             principal is None
             and harness.security_config.require_auth
-            and request.url.path.startswith("/mcp")
+            and (is_mcp_path or (is_a2a_path and not is_a2a_public_card))
         ):
             return Response(
                 content=json.dumps(
-                    {"detail": "Authentication required for Central MCP Orchestrator (/mcp)."}
+                    {"detail": f"Authentication required for {req_path}."}
                 ),
                 status_code=401,
                 media_type="application/json",
             )
 
-        with harness.telemetry.start_span(
-            f"http.{request.method}.{request.url.path}",
-            attributes={"http.method": request.method, "http.path": request.url.path},
-            parent_context=parent_ctx,
+        if harness._draining and (
+            is_mcp_path or is_a2a_path or req_path.startswith("/v1/agent/")
         ):
-            with a2a_call_path_context(parsed_path):
-                with principal_context(principal):
-                    response = await call_next(request)
-                    harness.telemetry.metrics.inc_counter(
-                        "adk_harness_http_requests_total",
-                        labels={
-                            "method": request.method,
-                            "path": request.url.path,
-                            "status_code": str(response.status_code),
-                        },
-                        help_text="Total HTTP requests handled by harness control plane",
-                    )
-                    return response
+            return Response(
+                content=json.dumps(
+                    {
+                        "detail": f"Harness '{harness.app_name}' is draining for graceful shutdown; retry against another replica."
+                    }
+                ),
+                status_code=503,
+                media_type="application/json",
+            )
+
+        track_subapp_inflight = is_mcp_path or (is_a2a_path and not is_a2a_public_card)
+        if track_subapp_inflight:
+            harness._inflight_turns += 1
+            harness._drain_idle_event.clear()
+
+        try:
+            with harness.telemetry.start_span(
+                f"http.{request.method}.{req_path}",
+                attributes={"http.method": request.method, "http.path": req_path},
+                parent_context=parent_ctx,
+            ):
+                with a2a_call_path_context(parsed_path):
+                    with principal_context(principal):
+                        response = await call_next(request)
+                        harness.telemetry.metrics.inc_counter(
+                            "adk_harness_http_requests_total",
+                            labels={
+                                "method": request.method,
+                                "path": req_path,
+                                "status_code": str(response.status_code),
+                            },
+                            help_text="Total HTTP requests handled by harness control plane",
+                        )
+                        return response
+        finally:
+            if track_subapp_inflight:
+                harness._inflight_turns = max(0, harness._inflight_turns - 1)
+                if harness._inflight_turns == 0:
+                    harness._drain_idle_event.set()
 
     def _map_domain_error(exc: Exception) -> HTTPException:
         if isinstance(exc, HarnessDrainingError):
@@ -361,7 +395,8 @@ def create_harness_fastapi_app(
     async def telemetry_snapshot(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
         try:
             _principal, eff_tenant = harness.ops.require_principal(
-                (HarnessRole.TENANT_OPERATOR, HarnessRole.PLATFORM_ADMIN)
+                (HarnessRole.TENANT_OPERATOR, HarnessRole.PLATFORM_ADMIN),
+                app_name=harness.app_name,
             )
             audit_items, audit_truncated = harness.telemetry.recent_audit_events(
                 tenant_id=eff_tenant, limit=limit
@@ -673,10 +708,11 @@ def create_harness_fastapi_app(
     @app.post("/v1/schedules/tick")
     async def manual_scheduler_tick() -> dict[str, Any]:
         try:
-            harness.ops.require_principal(
-                (HarnessRole.TENANT_OPERATOR, HarnessRole.PLATFORM_ADMIN)
+            _p, eff_tenant = harness.ops.require_principal(
+                (HarnessRole.TENANT_OPERATOR, HarnessRole.PLATFORM_ADMIN),
+                app_name=harness.app_name,
             )
-            outcomes = await harness.scheduler.tick_once()
+            outcomes = await harness.scheduler.tick_once(tenant_id=eff_tenant)
             return {"outcomes": outcomes}
         except Exception as exc:
             raise _map_domain_error(exc) from exc
@@ -734,6 +770,7 @@ def create_harness_fastapi_app(
                 rpc_url=body.rpc_url,
                 skills=body.skills,
                 auth_header_env=body.auth_header_env,
+                allow_internal_http=body.allow_internal_http,
                 timeout_seconds=body.timeout_seconds,
                 max_hop_budget=body.max_hop_budget,
             )
@@ -777,6 +814,13 @@ def create_harness_fastapi_app(
             deleted = await harness.ops.unregister_a2a_agent(
                 app_name=harness.app_name, agent_name=agent_name
             )
+            if deleted:
+                _p, eff_t = harness.ops.require_principal(
+                    (HarnessRole.TENANT_OPERATOR,), app_name=harness.app_name
+                )
+                await harness.a2a_registry.evict_agent(
+                    tenant_id=eff_t, app_name=harness.app_name, agent_name=agent_name
+                )
             return {"deleted": deleted, "agent_name": agent_name}
         except Exception as exc:
             raise _map_domain_error(exc) from exc
@@ -837,6 +881,13 @@ def create_harness_fastapi_app(
             deleted = await harness.ops.unregister_mcp_server(
                 app_name=harness.app_name, server_name=server_name
             )
+            if deleted:
+                _p, eff_t = harness.ops.require_principal(
+                    (HarnessRole.TENANT_OPERATOR,), app_name=harness.app_name
+                )
+                await harness.mcp_toolset.evict_server(
+                    tenant_id=eff_t, app_name=harness.app_name, server_name=server_name
+                )
             return {"deleted": deleted, "server_name": server_name}
         except Exception as exc:
             raise _map_domain_error(exc) from exc
@@ -974,7 +1025,8 @@ def create_harness_fastapi_app(
     async def flush_outbound() -> dict[str, Any]:
         try:
             _p, eff_tenant = harness.ops.require_principal(
-                (HarnessRole.TENANT_OPERATOR, HarnessRole.PLATFORM_ADMIN)
+                (HarnessRole.TENANT_OPERATOR, HarnessRole.PLATFORM_ADMIN),
+                app_name=harness.app_name,
             )
             return await harness.channel_gateway.flush_outbound_deliveries(
                 tenant_id=eff_tenant

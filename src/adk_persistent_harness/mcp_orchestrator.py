@@ -20,6 +20,7 @@ from .security import (
     HarnessAuthorizationError,
     HarnessPrincipal,
     domain_scope_context,
+    get_current_domain_scope,
     principal_context,
 )
 
@@ -330,6 +331,7 @@ class HarnessMcpOrchestratorServer:
                     "execution_mode": harness.execution_mode.value,
                     "active_domain": active_domain.domain_id if active_domain else None,
                     "domains": [d.model_dump(mode="json") for d in dom_page.items],
+                    "domains_truncated": dom_page.truncated,
                     "mcp_servers": [m.model_dump(mode="json") for m in mcps],
                     "mcp_truncated": mcp_page.truncated,
                     "a2a_agents": [a.model_dump(mode="json") for a in a2as],
@@ -354,22 +356,31 @@ class HarnessMcpOrchestratorServer:
             )
             parsed_args = json.loads(arguments_json) if arguments_json.strip() else {}
             fq_tool = f"{server_name}__{tool_name}"
-            gated = await self._check_gate_or_open_hitl(
-                principal=principal,
-                tenant_id=eff_tenant,
-                session_id=session_id,
-                tool_name=fq_tool,
-                tool_args=parsed_args,
-            )
-            if gated is not None:
-                return gated
-
             try:
                 active_domain = (
                     await harness.resolve_domain_scope(tenant_id=eff_tenant, domain_id=domain_id)
                     if domain_id
-                    else None
+                    else get_current_domain_scope()
                 )
+                if (
+                    active_domain is not None
+                    and active_domain.strict_boundary
+                    and server_name not in active_domain.allowed_mcp_servers
+                ):
+                    raise DomainBoundaryViolationError(
+                        f"Domain boundary violation: MCP server '{server_name}' is not permitted "
+                        f"in strict domain '{active_domain.domain_id}' (allowed={active_domain.allowed_mcp_servers})."
+                    )
+                gated = await self._check_gate_or_open_hitl(
+                    principal=principal,
+                    tenant_id=eff_tenant,
+                    session_id=session_id,
+                    tool_name=fq_tool,
+                    tool_args=parsed_args,
+                )
+                if gated is not None:
+                    return gated
+
                 with domain_scope_context(active_domain):
                     return await harness.mcp_toolset.invoke_federated_tool(
                         tenant_id=eff_tenant,
@@ -384,6 +395,7 @@ class HarnessMcpOrchestratorServer:
         async def harness_sandbox_read_file(
             rel_path: str,
             max_bytes: int | None = None,
+            session_id: str = "mcp_sandbox",
         ) -> dict[str, Any]:
             """Read a workspace-relative file inside the jailed sandbox with explicit truncation reporting."""
             principal, eff_tenant = harness.ops.require_principal(
@@ -391,14 +403,15 @@ class HarnessMcpOrchestratorServer:
                 app_name=harness.app_name,
             )
             driver = harness.require_sandbox_driver()
-            ensure_policy_allows_direct_call(
-                gate=harness.permission_gate,
+            gated = await self._check_gate_or_open_hitl(
                 principal=principal,
                 tenant_id=eff_tenant,
-                session_id="mcp_sandbox",
+                session_id=session_id,
                 tool_name="harness_sandbox_read_file",
                 tool_args={"rel_path": rel_path},
             )
+            if gated is not None:
+                return gated
             res = await driver.read_file(rel_path, max_bytes=max_bytes)
             return res.model_dump(mode="json")
 
@@ -479,14 +492,15 @@ class HarnessMcpOrchestratorServer:
                 app_name=harness.app_name,
             )
             driver = harness.require_sandbox_driver()
-            ensure_policy_allows_direct_call(
-                gate=harness.permission_gate,
+            gated = await self._check_gate_or_open_hitl(
                 principal=principal,
                 tenant_id=eff_tenant,
                 session_id="mcp_sandbox",
                 tool_name="harness_sandbox_grep_files",
                 tool_args={"pattern": pattern, "rel_dir": rel_dir, "file_glob": file_glob},
             )
+            if gated is not None:
+                return gated
             try:
                 res = await driver.grep_files(
                     pattern,
@@ -707,14 +721,20 @@ class HarnessMcpOrchestratorServer:
         self,
         *,
         path: str = "/",
+        host: str = "0.0.0.0",
         stateless_http: bool = True,
         json_response: bool = True,
     ) -> Starlette:
-        return self.mcp.streamable_http_app(
-            streamable_http_path=path,
-            stateless_http=stateless_http,
-            json_response=json_response,
-        )
+        import inspect
+
+        kwargs: dict[str, Any] = {
+            "streamable_http_path": path,
+            "stateless_http": stateless_http,
+            "json_response": json_response,
+        }
+        if "host" in inspect.signature(self.mcp.streamable_http_app).parameters:
+            kwargs["host"] = host
+        return self.mcp.streamable_http_app(**kwargs)
 
     async def run_stdio_async(
         self, *, stdio_principal: HarnessPrincipal | None = None

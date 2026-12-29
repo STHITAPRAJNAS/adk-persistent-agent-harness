@@ -32,9 +32,11 @@ from .models import (
 from .recovery import TaskRecoverySupervisor
 from .scheduler import AutoSchedulePlanner, compute_next_fire_epoch
 from .security import (
+    DomainBoundaryViolationError,
     HarnessAuthorizationError,
     HarnessPrincipal,
     HarnessSecurityConfig,
+    StaleControlRevisionError,
     get_current_domain_scope,
     get_current_harness_principal,
 )
@@ -125,6 +127,15 @@ class HarnessOperationsService:
         if eff_tenant == "*":
             raise ValueError("Creating a goal as global admin requires an explicit `tenant_id`.")
         active_dom = get_current_domain_scope()
+        if (
+            active_dom is not None
+            and active_dom.strict_boundary
+            and domain_id is not None
+            and domain_id.strip() != active_dom.domain_id
+        ):
+            raise DomainBoundaryViolationError(
+                f"Cannot create goal in domain '{domain_id}' while confined to strict domain '{active_dom.domain_id}'."
+            )
         eff_domain = domain_id or (active_dom.domain_id if active_dom is not None else None)
         goal = GoalRecord(
             tenant_id=eff_tenant,
@@ -237,18 +248,25 @@ class HarnessOperationsService:
                 saved.tenant_id, app_name=saved.app_name, enabled_only=True, limit=200
             )
             for s in scheds_page.items:
-                if s.goal_id == saved.goal_id and (s.auto_retire_on_goal_complete or s.auto_managed):
-                    await self.store.upsert_schedule(
-                        s.model_copy(
-                            deep=True,
-                            update={
-                                "enabled": False,
-                                "last_outcome_summary": f"auto_retired_on_goal_{status.value.lower()}",
-                            },
-                        ),
-                        expected_revision=s.revision,
-                    )
-                    retired_ids.append(s.schedule_id)
+                if (
+                    s.goal_id == saved.goal_id
+                    and not s.locked_by_human
+                    and s.auto_retire_on_goal_complete
+                ):
+                    try:
+                        await self.store.upsert_schedule(
+                            s.model_copy(
+                                deep=True,
+                                update={
+                                    "enabled": False,
+                                    "last_outcome_summary": f"auto_retired_on_goal_{status.value.lower()}",
+                                },
+                            ),
+                            expected_revision=s.revision,
+                        )
+                        retired_ids.append(s.schedule_id)
+                    except StaleControlRevisionError:
+                        pass
         self.telemetry.record_audit_event(
             "goal.status_updated",
             tenant_id=saved.tenant_id,
@@ -288,15 +306,23 @@ class HarnessOperationsService:
         if eff_tenant == "*":
             raise ValueError("Creating a task as global admin requires an explicit `tenant_id`.")
 
+        active_dom = get_current_domain_scope()
+        if (
+            active_dom is not None
+            and active_dom.strict_boundary
+            and domain_id is not None
+            and domain_id.strip() != active_dom.domain_id
+        ):
+            raise DomainBoundaryViolationError(
+                f"Cannot create task in domain '{domain_id}' while confined to strict domain '{active_dom.domain_id}'."
+            )
         eff_domain = domain_id
         if eff_domain is None and goal_id:
             parent_goal = await self.store.get_goal(eff_tenant, goal_id)
             if parent_goal is not None:
                 eff_domain = parent_goal.domain_id
-        if eff_domain is None:
-            active_dom = get_current_domain_scope()
-            if active_dom is not None:
-                eff_domain = active_dom.domain_id
+        if eff_domain is None and active_dom is not None:
+            eff_domain = active_dom.domain_id
 
         deps = [d.strip() for d in (depends_on or []) if d.strip()]
         initial_status = TaskStatus.READY
@@ -726,15 +752,32 @@ class HarnessOperationsService:
                 "may mark a schedule `locked_by_human=True`."
             )
 
+        active_dom = get_current_domain_scope()
+        if (
+            active_dom is not None
+            and active_dom.strict_boundary
+            and domain_id is not None
+            and domain_id.strip() != active_dom.domain_id
+        ):
+            raise DomainBoundaryViolationError(
+                f"Cannot create schedule in domain '{domain_id}' while confined to strict domain '{active_dom.domain_id}'."
+            )
         eff_domain = domain_id
         if eff_domain is None and goal_id:
             parent_goal = await self.store.get_goal(eff_tenant, goal_id)
             if parent_goal is not None:
+                if (
+                    active_dom is not None
+                    and active_dom.strict_boundary
+                    and parent_goal.domain_id
+                    and parent_goal.domain_id != active_dom.domain_id
+                ):
+                    raise DomainBoundaryViolationError(
+                        f"Cannot bind schedule to cross-domain goal '{goal_id}' outside '{active_dom.domain_id}'."
+                    )
                 eff_domain = parent_goal.domain_id
-        if eff_domain is None:
-            active_dom = get_current_domain_scope()
-            if active_dom is not None:
-                eff_domain = active_dom.domain_id
+        if eff_domain is None and active_dom is not None:
+            eff_domain = active_dom.domain_id
 
         eff_creator_kind = created_by_kind or (
             "auto_harness" if auto_managed else ("human" if is_human_priv else "agent")
@@ -864,8 +907,11 @@ class HarnessOperationsService:
         if interval_seconds is not None:
             if interval_seconds <= 0:
                 raise ValueError("`interval_seconds` must be > 0.")
-            updates["interval_seconds"] = float(interval_seconds)
-            updates["base_interval_seconds"] = float(interval_seconds)
+            new_iv = float(interval_seconds)
+            updates["interval_seconds"] = new_iv
+            updates["base_interval_seconds"] = new_iv
+            if sched.max_interval_seconds is not None and sched.max_interval_seconds < new_iv:
+                updates["max_interval_seconds"] = new_iv * 2.0
             updates["consecutive_quiet_fires"] = 0
             recompute_fire = True
         if prompt_payload is not None:
@@ -962,8 +1008,9 @@ class HarnessOperationsService:
                 for s in list(working_schedules):
                     if (
                         s.enabled
+                        and not s.locked_by_human
                         and s.goal_id == g.goal_id
-                        and (s.auto_retire_on_goal_complete or s.auto_managed)
+                        and s.auto_retire_on_goal_complete
                     ):
                         disabled = await self.update_schedule(
                             schedule_id=s.schedule_id,
@@ -1043,10 +1090,21 @@ class HarnessOperationsService:
         if eff_tenant == "*":
             raise ValueError("Opening a HITL ticket requires an explicit tenant scope.")
         now = time.time()
+        active_dom = get_current_domain_scope()
+        eff_domain = active_dom.domain_id if active_dom is not None else None
+        if eff_domain is None and task_id:
+            t_lookup = await self.store.get_task(eff_tenant, task_id)
+            if t_lookup is not None:
+                eff_domain = t_lookup.domain_id
+        if eff_domain is None and goal_id:
+            g_lookup = await self.store.get_goal(eff_tenant, goal_id)
+            if g_lookup is not None:
+                eff_domain = g_lookup.domain_id
         ticket = HitlTicketRecord(
             tenant_id=eff_tenant,
             app_name=app_name,
             user_id=principal.subject,
+            domain_id=eff_domain,
             session_id=session_id,
             invocation_id=invocation_id,
             function_call_id=function_call_id,
@@ -1221,10 +1279,14 @@ class HarnessOperationsService:
         rpc_url: str | None = None,
         skills: list[str] | None = None,
         auth_header_env: str | None = None,
+        allow_internal_http: bool = False,
         timeout_seconds: float = 120.0,
         max_hop_budget: int = 4,
         tenant_id: str | None = None,
     ) -> RegisteredA2aAgentRecord:
+        from .registries import validate_a2a_card_url_transport
+        from .security import validate_safe_peer_env_key
+
         principal, eff_tenant = self.require_principal(
             (HarnessRole.TENANT_OPERATOR,),
             app_name=app_name,
@@ -1232,16 +1294,24 @@ class HarnessOperationsService:
         )
         if eff_tenant == "*":
             raise ValueError("Registering an A2A agent requires an explicit tenant scope.")
+        clean_card_url = agent_card_url.strip()
+        validate_a2a_card_url_transport(
+            clean_card_url, allow_internal_http=bool(allow_internal_http)
+        )
+        clean_auth_env = (
+            validate_safe_peer_env_key(auth_header_env) if auth_header_env else None
+        )
         rec = RegisteredA2aAgentRecord(
             agent_name=agent_name.strip(),
             tenant_id=eff_tenant,
             app_name=app_name,
             domain_id=domain_id.strip() if domain_id else None,
             description=description.strip(),
-            agent_card_url=agent_card_url.strip(),
+            agent_card_url=clean_card_url,
             rpc_url=rpc_url.strip() if rpc_url else None,
             skills=list(skills or []),
-            auth_header_env=auth_header_env,
+            auth_header_env=clean_auth_env,
+            allow_internal_http=bool(allow_internal_http),
             timeout_seconds=timeout_seconds,
             max_hop_budget=max_hop_budget,
         )
@@ -1308,6 +1378,9 @@ class HarnessOperationsService:
         timeout_seconds: float = 15.0,
         tenant_id: str | None = None,
     ) -> RegisteredMcpServerRecord:
+        from .registries import validate_outbound_endpoint_url
+        from .security import validate_safe_peer_env_key
+
         principal, eff_tenant = self.require_principal(
             (HarnessRole.TENANT_OPERATOR,),
             app_name=app_name,
@@ -1315,10 +1388,23 @@ class HarnessOperationsService:
         )
         if eff_tenant == "*":
             raise ValueError("Registering an MCP server requires an explicit tenant scope.")
-        if transport == McpTransportKind.STDIO and not command:
-            raise ValueError("STDIO MCP server registration requires `command`.")
-        if transport in (McpTransportKind.SSE, McpTransportKind.STREAMABLE_HTTP) and not endpoint_url:
-            raise ValueError(f"{transport.value} MCP server registration requires `endpoint_url`.")
+        if transport == McpTransportKind.STDIO:
+            if not self.security_config.allow_stdio_mcp_registration and not principal.has_any_role(
+                (HarnessRole.PLATFORM_ADMIN,)
+            ):
+                raise HarnessAuthorizationError(
+                    "STDIO MCP child-process registration is disabled for tenant operators on this cluster; use streamable_http or sse."
+                )
+            if not command:
+                raise ValueError("STDIO MCP server registration requires `command`.")
+        clean_endpoint = endpoint_url
+        if transport in (McpTransportKind.SSE, McpTransportKind.STREAMABLE_HTTP):
+            if not endpoint_url:
+                raise ValueError(f"{transport.value} MCP server registration requires `endpoint_url`.")
+            clean_endpoint = validate_outbound_endpoint_url(
+                endpoint_url, field_name="endpoint_url"
+            )
+        clean_env_keys = [validate_safe_peer_env_key(k) for k in (env_keys or [])]
 
         rec = RegisteredMcpServerRecord(
             server_name=server_name.strip(),
@@ -1329,8 +1415,8 @@ class HarnessOperationsService:
             transport=transport,
             command=command,
             args=list(args or []),
-            env_keys=list(env_keys or []),
-            endpoint_url=endpoint_url,
+            env_keys=clean_env_keys,
+            endpoint_url=clean_endpoint,
             allowed_tools=list(allowed_tools) if allowed_tools is not None else None,
             required_role=required_role,
             timeout_seconds=timeout_seconds,
@@ -1395,6 +1481,9 @@ class HarnessOperationsService:
         signing_secret_env: str | None = None,
         tenant_id: str | None = None,
     ) -> ChannelSubscriptionRecord:
+        from .registries import validate_outbound_endpoint_url
+        from .security import validate_safe_peer_env_key
+
         principal, eff_tenant = self.require_principal(
             (HarnessRole.TENANT_OPERATOR,),
             app_name=app_name,
@@ -1402,6 +1491,16 @@ class HarnessOperationsService:
         )
         if eff_tenant == "*":
             raise ValueError("Registering a channel requires an explicit tenant scope.")
+        clean_webhook = (
+            validate_outbound_endpoint_url(webhook_url, field_name="webhook_url")
+            if webhook_url
+            else None
+        )
+        clean_secret_env = (
+            validate_safe_peer_env_key(signing_secret_env)
+            if signing_secret_env
+            else None
+        )
         rec = ChannelSubscriptionRecord(
             tenant_id=eff_tenant,
             app_name=app_name,
@@ -1409,8 +1508,8 @@ class HarnessOperationsService:
             surface=surface.strip(),
             external_channel_ref=external_channel_ref.strip(),
             watch_mode=watch_mode,
-            webhook_url=webhook_url,
-            signing_secret_env=signing_secret_env,
+            webhook_url=clean_webhook,
+            signing_secret_env=clean_secret_env,
         )
         return await self.store.upsert_channel(rec)
 
@@ -1638,6 +1737,7 @@ class HarnessOperationsService:
                 rpc_url=a2a_cfg.get("rpc_url"),
                 skills=list(a2a_cfg.get("skills") or []),
                 auth_header_env=a2a_cfg.get("auth_header_env"),
+                allow_internal_http=bool(a2a_cfg.get("allow_internal_http", False)),
                 timeout_seconds=float(a2a_cfg.get("timeout_seconds") or 120.0),
                 max_hop_budget=int(a2a_cfg.get("max_hop_budget") or 4),
                 tenant_id=tenant_id,
@@ -1670,19 +1770,38 @@ class HarnessOperationsService:
         )
 
         created_schedules: list[str] = []
+        existing_scheds_page = await self.list_schedules(
+            app_name=app_name, enabled_only=False, limit=250, tenant_id=tenant_id
+        )
+        by_name = {
+            (s.domain_id, s.name): s for s in existing_scheds_page.items
+        }
         for sched_cfg in manifest.schedules:
-            s_rec = await self.create_schedule(
-                app_name=app_name,
-                name=str(sched_cfg["name"]),
-                trigger_kind=TriggerKind(str(sched_cfg["trigger_kind"]).upper()),
-                domain_id=manifest.domain_id,
-                cron_expr=sched_cfg.get("cron_expr"),
-                interval_seconds=sched_cfg.get("interval_seconds"),
-                condition_key=sched_cfg.get("condition_key"),
-                prompt_payload=str(sched_cfg.get("prompt_payload") or "__heartbeat__"),
-                quiet_if_noop=bool(sched_cfg.get("quiet_if_noop", True)),
-                tenant_id=tenant_id,
-            )
+            s_name = str(sched_cfg["name"]).strip()
+            existing_s = by_name.get((manifest.domain_id, s_name))
+            if existing_s is not None:
+                s_rec = await self.update_schedule(
+                    schedule_id=existing_s.schedule_id,
+                    cron_expr=sched_cfg.get("cron_expr"),
+                    interval_seconds=sched_cfg.get("interval_seconds"),
+                    prompt_payload=str(sched_cfg.get("prompt_payload") or "__heartbeat__"),
+                    quiet_if_noop=bool(sched_cfg.get("quiet_if_noop", True)),
+                    tenant_id=tenant_id,
+                )
+            else:
+                s_rec = await self.create_schedule(
+                    app_name=app_name,
+                    name=s_name,
+                    trigger_kind=TriggerKind(str(sched_cfg["trigger_kind"]).upper()),
+                    domain_id=manifest.domain_id,
+                    cron_expr=sched_cfg.get("cron_expr"),
+                    interval_seconds=sched_cfg.get("interval_seconds"),
+                    condition_key=sched_cfg.get("condition_key"),
+                    prompt_payload=str(sched_cfg.get("prompt_payload") or "__heartbeat__"),
+                    quiet_if_noop=bool(sched_cfg.get("quiet_if_noop", True)),
+                    tenant_id=tenant_id,
+                )
+                by_name[(manifest.domain_id, s_name)] = s_rec
             created_schedules.append(s_rec.schedule_id)
 
         return {

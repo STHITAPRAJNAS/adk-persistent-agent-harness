@@ -158,11 +158,25 @@ adk-harness run-lab --ephemeral --live-model ollama/qwen3:8b --skills-dir skills
 
 ---
 
+## Live 8-Container Docker Multi-Agent Mesh & Public Benchmark Evaluation (`v0.5.0`)
+
+Frozen `src/adk_persistent_harness` SHA-256: `1bddb9d6f1ff118490e302aabb3a937580ede7ad84997c015898eff84b459d45` (`31` files). Full methodology, Wilson 95% CIs, exact two-sided McNemar $p$-values, and symmetrical win/loss root-cause analysis are documented in [`docs/benchmarks_and_docker_mesh_evaluation.md`](docs/benchmarks_and_docker_mesh_evaluation.md).
+
+1. **Live 8-Container Docker Mesh ([`deploy/docker-compose.live-mesh.yml`](deploy/docker-compose.live-mesh.yml) + [`benchmarks/run_docker_live_multi_agent_mesh.py`](benchmarks/run_docker_live_multi_agent_mesh.py))**:
+   - Runs `pgvector/pgvector:pg16` (`NOSUPERUSER NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY`), **3 Streamable-HTTP MCP Knowledge Base containers** (`mcp-policy-kb`, `mcp-warehouse-kb`, `mcp-code-audit-kb`), **3 Remote A2A Specialist Agent containers** (`a2a-policy-researcher`, `a2a-warehouse-analyst`, `a2a-code-auditor`), and **1 Central `PersistentAgentHarness` Orchestrator container** against live local GPU Ollama (`ollama/qwen3:8b` & `ollama/qwen2.5-coder:7b`).
+   - **Result**: **`6 / 6` complex scenarios passed (`100%`, `66.28s`)**, covering Postgres `FORCE RLS` multi-tenant isolation, cross-domain `DomainBoundaryViolationError` blocking, 2026 v2 vs. deprecated 2024 v1 policy KB conflict resolution, multi-table warehouse SQL blast-radius analysis via A2A, in-container `/workspace` code repair + real `pytest` self-repair (1 attempt) + `a2a_code_auditor` AST `COMPLIANCE_APPROVED` sign-off + autonomous 300s goal heartbeat provisioning & auto-retirement on goal completion, and HTTP `403` protection of `locked_by_human=True` schedules.
+
+2. **Paired Unmodified Public Benchmarks on Local Small-Model Ollama ([`benchmarks/run_public_harness_benchmarks.py`](benchmarks/run_public_harness_benchmarks.py), $T = 0.0$, Zero Leakage)**:
+   - **OpenAI `HumanEval`** ($N = 40$, `ollama/qwen2.5-coder:7b`, strict zero-leakage public-docstring `pytest` verifier): `raw_zero_shot` **`36/40` (`90.00%`, 95% CI `[76.95%, 96.04%]`)** vs. `persistent_harness_sandbox_shift` **`36/40` (`90.00%`, 95% CI `[76.95%, 96.04%]`)**, $\Delta = 0.00\text{ pp}$, exact McNemar $p = 1.000000$ (`0` wins, `0` losses) — demonstrating that zero-leakage single-example docstring checks saturate when a 7B coder already passes public examples, whereas full domain `pytest` suites (Docker Scenario 5) drive 1-shift self-repair to `100%`.
+   - **`BIRD-SQL Mini-Dev`** ($N = 32$, unmodified first `4` items across all `8` official SQLite DBs, `ollama/qwen3:8b`, 3 arms): `raw_single_turn_ddl_only` **`5/32` (`15.62%`, CI `[6.86%, 31.75%]`)** vs. equal-info `raw_single_turn_ddl_plus_bm25_kb` **`4/32` (`12.50%`, CI `[4.97%, 28.07%]`)** vs. `persistent_harness_mcp_kb_and_probe` **`3/32` (`9.38%`, CI `[3.24%, 24.22%]`)** ($\Delta = -6.24\text{ pp}$, McNemar $p = 0.625$ vs. DDL-only [`1` win: `Q469`; `3` losses: `Q240`, `Q242`, `Q333`]; $\Delta = -3.12\text{ pp}$, McNemar $p = 1.0$ vs. equal-info BM25 [`2` wins: `Q152`, `Q469`; `3` losses: `Q197`, `Q242`, `Q333`]). Live MCP DB probing cut hard SQLite `sql_error` crashes by **85.7%** (`7/32 -> 1/32`), while losses stem from 8B output-column arity drift (`SELECT col1, col2` vs. `SELECT col1`) and unscoped 6-subagent exploration loops on single-shot SQL items.
+
+---
+
 ## Testing & Verification
 
 ```bash
-ruff check src tests
+ruff check src tests benchmarks
 pytest -v
 ```
 
-See [`docs/architecture_and_guide.md`](docs/architecture_and_guide.md) for the complete architectural blueprint, sequence flows, and API reference.
+See [`docs/architecture_and_guide.md`](docs/architecture_and_guide.md) and [`docs/benchmarks_and_docker_mesh_evaluation.md`](docs/benchmarks_and_docker_mesh_evaluation.md) for the complete architectural blueprint, sequence flows, benchmark tables, and API reference.

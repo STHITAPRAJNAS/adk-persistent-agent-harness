@@ -175,6 +175,7 @@ class CompositeMemoryHarnessBridge:
         *,
         app_name: str,
         default_user_id: str = "system",
+        drain_on_close: bool = False,
     ) -> CompositeMemoryAdkPlugin:
         return CompositeMemoryAdkPlugin(
             self.memory_service,
@@ -186,7 +187,7 @@ class CompositeMemoryHarnessBridge:
             auto_record_tool_traces=True,
             background_commit=self.background_commit,
             retrieval_strategy=self.retrieval_strategy,
-            drain_on_close=True,
+            drain_on_close=drain_on_close,
         )
 
     def build_memory_tools(

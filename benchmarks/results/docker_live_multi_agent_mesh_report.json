@@ -1,0 +1,144 @@
+{
+  "suite": "docker_8_container_multi_a2a_multi_kb_ollama_live_e2e",
+  "timestamp_epoch": 1798569333.5225093,
+  "frozen_src": {
+    "sha256": "1bddb9d6f1ff118490e302aabb3a937580ede7ad84997c015898eff84b459d45",
+    "file_count": 31
+  },
+  "container_readyz": {
+    "status": "ready",
+    "app_name": "docker_mesh_orchestrator",
+    "execution_mode": "hybrid",
+    "component_role": "all",
+    "draining": false,
+    "inflight_turns": 0,
+    "store_healthy": true,
+    "store_error": null,
+    "skills_loaded": 3,
+    "sandbox_driver": "local_jailed",
+    "mcp_orchestrator_mounted": true
+  },
+  "all_scenarios_passed": true,
+  "passed_count": 6,
+  "total_scenarios": 6,
+  "total_duration_s": 66.28,
+  "scenarios": {
+    "1_postgres_force_rls_isolation": {
+      "passed": true,
+      "cross_tenant_leak": false,
+      "same_tenant_found": true,
+      "persisted_pg_a2a_tasks": 2,
+      "duration_s": 0.23
+    },
+    "2_docker_mesh_discovery_and_domain_boundary": {
+      "passed": true,
+      "a2a_container_health": {
+        "a2a_policy_researcher": true,
+        "a2a_warehouse_analyst": true,
+        "a2a_code_auditor": true
+      },
+      "mcp_kb_container_tools": {
+        "policy_kb_mcp": [
+          "policy_kb_mcp__get_policy_document",
+          "policy_kb_mcp__list_active_policy_ids",
+          "policy_kb_mcp__search_policy_kb"
+        ],
+        "warehouse_kb_mcp": [
+          "warehouse_kb_mcp__inspect_warehouse_schema",
+          "warehouse_kb_mcp__query_readonly_warehouse_sql",
+          "warehouse_kb_mcp__search_incident_kb"
+        ],
+        "code_audit_kb_mcp": [
+          "code_audit_kb_mcp__audit_python_code_ast",
+          "code_audit_kb_mcp__search_engineering_patterns_kb"
+        ]
+      },
+      "cross_domain_escape_blocked": true,
+      "duration_s": 0.44
+    },
+    "3_live_ollama_kb_supersession_and_a2a_policy_research": {
+      "passed": true,
+      "checks": {
+        "cites_active_v2_doc": true,
+        "eur_35_bps": true,
+        "gbp_28_bps": true,
+        "high_reserve_8_5": true,
+        "standard_reserve_2_5": true,
+        "webhook_skew_180": false
+      },
+      "invoked_tools": [
+        "policy_kb_mcp__search_policy_kb",
+        "policy_kb_mcp__get_policy_document"
+      ],
+      "response_excerpt": "1. **Active policy doc_id**: `POL-FIN-2026-V2`  \n2. **EUR->USD fee bps**: `35 bps` (`0.0035`)  \n3. **GBP->USD fee bps**: `28 bps` (`0.0028`)  \n4. **HIGH risk reserve holdback percentage**: `8.5%`  \n5. **STANDARD risk reserve holdback percentage**: `2.5%`  \n6. **Maximum allowed webhook timestamp skew in seconds**: Not explicitly mentioned in the provided policy document, but based on the webhook standard `SEC-WEBHOOK-2026-09`, the timestamp is expected to be precise and aligned with the system's epoch time, with anti-replay mechanisms in place. For exact skew limits, further details from the webhook standard document would be required.",
+      "duration_s": 14.4
+    },
+    "4_live_ollama_warehouse_sql_blast_radius_via_a2a": {
+      "passed": true,
+      "checks": {
+        "eur_corridor_flagged": true,
+        "jpy_corridor_flagged": true,
+        "exact_total_drift_4138_58": false,
+        "top_merchant_m101": true
+      },
+      "invoked_tools": [
+        "warehouse_kb_mcp__inspect_warehouse_schema",
+        "warehouse_kb_mcp__query_readonly_warehouse_sql",
+        "warehouse_kb_mcp__query_readonly_warehouse_sql"
+      ],
+      "response_excerpt": "1. The FX corridors in `corridor_slo_metrics` that have `burn_rate >= 2.0` are:\n   - `EUR->USD`\n   - `JPY->USD`\n\n2. The exact `ROUND(SUM(payout_overpayment_drift_usd), 2)` across all rows in `fx_corridor_settlements` is **1999.28**, and the merchant_id with the largest overpayment drift is **M-101**.",
+      "duration_s": 5.04
+    },
+    "5_live_codegen_container_pytest_a2a_audit_and_auto_schedule_retire": {
+      "passed": true,
+      "http_cross_tenant_404": true,
+      "auto_schedule_300s_provisioned": true,
+      "baseline_buggy_pytest_failed": true,
+      "ollama_repair_attempts_needed": 1,
+      "in_container_pytest_passed": true,
+      "independent_command_verifier_passed": true,
+      "a2a_code_auditor_excerpt": "COMPLIANCE_APPROVED\nCOMPLIANCE_APPROVED",
+      "auto_schedule_retired_on_goal_complete": true,
+      "duration_s": 45.92
+    },
+    "6_human_locked_schedule_and_mesh_telemetry": {
+      "passed": true,
+      "agent_tamper_status_code": 403,
+      "human_delete_status_code": 200,
+      "otel_finished_spans": 86,
+      "peer_reliability_scorecard": [
+        {
+          "peer_id": "mcp:code_audit_kb_mcp",
+          "kind": "mcp",
+          "successes": 2,
+          "failures": 0,
+          "verification_passes": 0,
+          "verification_rejections": 0,
+          "ewma_latency_ms": 31.39,
+          "reliability_score": 0.75
+        },
+        {
+          "peer_id": "a2a:a2a_code_auditor",
+          "kind": "a2a",
+          "successes": 1,
+          "failures": 0,
+          "verification_passes": 0,
+          "verification_rejections": 0,
+          "ewma_latency_ms": 15679.87,
+          "reliability_score": 0.6667
+        },
+        {
+          "peer_id": "worker_subagent",
+          "kind": "subagent",
+          "successes": 0,
+          "failures": 0,
+          "verification_passes": 1,
+          "verification_rejections": 0,
+          "ewma_latency_ms": 0.0,
+          "reliability_score": 0.5583
+        }
+      ],
+      "duration_s": 0.06
+    }
+  }
+}

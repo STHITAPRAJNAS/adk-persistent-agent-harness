@@ -2,30 +2,52 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     environment:
-      POSTGRES_USER: harness
+      POSTGRES_USER: harness_admin
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-harness_local_dev_pw}
       POSTGRES_DB: adk_harness
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U harness -d adk_harness"]
+      test: ["CMD-SHELL", "pg_isready -U harness_admin -d adk_harness"]
       interval: 5s
       timeout: 3s
       retries: 10
     volumes:
       - pgdata:/var/lib/postgresql/data
 
+  pg-rls-bootstrap:
+    image: pgvector/pgvector:pg16
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-harness_local_dev_pw}
+    command:
+      - "bash"
+      - "-c"
+      - |
+        psql -h postgres -U harness_admin -d adk_harness -v ON_ERROR_STOP=1 <<'SQL'
+        DO $$$$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'harness_rls_app') THEN
+            CREATE ROLE harness_rls_app LOGIN PASSWORD 'harness_rls_app_pw' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+          END IF;
+        END $$$$;
+        GRANT ALL PRIVILEGES ON SCHEMA public TO harness_rls_app;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO harness_rls_app;
+        SQL
+
   harness-api:
     build:
       context: ..
       dockerfile: Dockerfile
     depends_on:
-      postgres:
-        condition: service_healthy
+      pg-rls-bootstrap:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-      - /workspace:rw,noexec,nosuid,size=128m
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+      - /workspace:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0755
     cap_drop:
       - ALL
     security_opt:
@@ -33,27 +55,28 @@ services:
     environment:
       HARNESS_APP_NAME: enterprise_domain_orchestrator
       HARNESS_BACKEND: postgres
-      HARNESS_POSTGRES_DSN: postgresql://harness:${POSTGRES_PASSWORD:-harness_local_dev_pw}@postgres:5432/adk_harness
+      HARNESS_POSTGRES_DSN: postgresql://harness_rls_app:${HARNESS_DB_APP_PASSWORD:-harness_rls_app_pw}@postgres:5432/adk_harness
       HARNESS_COMPONENT_ROLE: api
       HARNESS_PERMISSION_POLICY: strict_enterprise
+      HARNESS_ALLOW_STDIO_MCP: "false"
       HARNESS_LOG_FORMAT: json
-      HARNESS_JWT_SECRET: ${HARNESS_JWT_SECRET:-change-me-local-compose-jwt-secret-32b}
+      HARNESS_JWT_SECRET: ${HARNESS_JWT_SECRET:?Set HARNESS_JWT_SECRET (>=16 bytes)}
       HARNESS_DOMAIN_BUNDLES: /app/domains/fintech_secops_domain.json
     command: ["serve", "--host", "0.0.0.0", "--port", "8000", "--component-role", "api", "--strict-policy", "--json-logs"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
   harness-worker:
     build:
       context: ..
       dockerfile: Dockerfile
     depends_on:
-      postgres:
-        condition: service_healthy
+      pg-rls-bootstrap:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-      - /workspace:rw,noexec,nosuid,size=64m
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+      - /workspace:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=0755
     cap_drop:
       - ALL
     security_opt:
@@ -61,12 +84,18 @@ services:
     environment:
       HARNESS_APP_NAME: enterprise_domain_orchestrator
       HARNESS_BACKEND: postgres
-      HARNESS_POSTGRES_DSN: postgresql://harness:${POSTGRES_PASSWORD:-harness_local_dev_pw}@postgres:5432/adk_harness
+      HARNESS_POSTGRES_DSN: postgresql://harness_rls_app:${HARNESS_DB_APP_PASSWORD:-harness_rls_app_pw}@postgres:5432/adk_harness
       HARNESS_COMPONENT_ROLE: worker
       HARNESS_PERMISSION_POLICY: strict_enterprise
+      HARNESS_ALLOW_STDIO_MCP: "false"
       HARNESS_LOG_FORMAT: json
-      HARNESS_JWT_SECRET: ${HARNESS_JWT_SECRET:-change-me-local-compose-jwt-secret-32b}
+      HARNESS_JWT_SECRET: ${HARNESS_JWT_SECRET:?Set HARNESS_JWT_SECRET (>=16 bytes)}
     command: ["serve", "--host", "0.0.0.0", "--port", "8001", "--component-role", "worker", "--strict-policy", "--json-logs"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/livez', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:

@@ -46,7 +46,11 @@ from .registries import (
     CALL_PATH_HEADER,
     DynamicA2aRegistryManager,
     GovernedMcpToolset,
+    NonClosingToolsetView,
     TransferableRemoteA2aAgent,
+    is_private_mesh_host,
+    validate_a2a_card_url_transport,
+    validate_outbound_endpoint_url,
 )
 from .remote_client import AdaptivePeerScorecard, RemotePersistentHarnessClient
 from .runtime import (
@@ -109,6 +113,7 @@ from .security import (
     principal_context,
     reset_current_harness_principal,
     set_current_harness_principal,
+    validate_safe_peer_env_key,
     verify_harness_jwt,
     verify_webhook_hmac_sha256,
 )
@@ -128,7 +133,7 @@ from .telemetry import (
     configure_structured_logging,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -207,6 +212,11 @@ __all__ = [
     "TransferableRemoteA2aAgent",
     "DynamicA2aRegistryManager",
     "GovernedMcpToolset",
+    "NonClosingToolsetView",
+    "is_private_mesh_host",
+    "validate_a2a_card_url_transport",
+    "validate_outbound_endpoint_url",
+    "validate_safe_peer_env_key",
     "AdaptivePeerScorecard",
     "RemotePersistentHarnessClient",
     "SandboxViolationError",

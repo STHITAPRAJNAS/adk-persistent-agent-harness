@@ -192,6 +192,7 @@ class PersistentAgentHarness:
             store=self.store,
             app_name=self.app_name,
             default_tenant_id=self.security_config.local_dev_tenant_id,
+            require_auth=self.security_config.require_auth,
             telemetry=self.telemetry,
             scorecard=self.peer_scorecard,
             env_resolver=secret_resolver,
@@ -207,6 +208,7 @@ class PersistentAgentHarness:
         self.channel_gateway = ExternalChannelGateway(
             store=self.store,
             agent_dispatch_fn=self._dispatch_channel_turn,
+            require_auth=self.security_config.require_auth,
             telemetry=self.telemetry,
             secret_resolver=secret_resolver,
             http_client=outbound_http_client,
@@ -251,7 +253,11 @@ class PersistentAgentHarness:
             app_name=app_name,
             model=model,
             store=DurableSqliteControlStore(base_dir / "control_plane.sqlite3"),
-            a2a_task_store=DurableA2aTaskStore(base_dir / "a2a_tasks.sqlite3"),
+            a2a_task_store=DurableA2aTaskStore(
+                base_dir / "a2a_tasks.sqlite3",
+                default_tenant_id=sec.local_dev_tenant_id,
+                require_auth=sec.require_auth,
+            ),
             memory_bridge=mem,
             security_config=sec,
             telemetry=tel,
@@ -284,6 +290,14 @@ class PersistentAgentHarness:
             default_tenant_id=sec.local_dev_tenant_id,
             telemetry=tel,
         )
+        pg_a2a = DurablePostgresA2aTaskStore(
+            postgres_dsn,
+            default_tenant_id=sec.local_dev_tenant_id,
+            min_pool_size=min_pool_size,
+            max_pool_size=max(2, max_pool_size // 2),
+            apply_ddl_on_init=False,
+        )
+        pg_a2a.require_auth = sec.require_auth
         return cls(
             app_name=app_name,
             model=model,
@@ -292,13 +306,7 @@ class PersistentAgentHarness:
                 min_pool_size=min_pool_size,
                 max_pool_size=max_pool_size,
             ),
-            a2a_task_store=DurablePostgresA2aTaskStore(
-                postgres_dsn,
-                default_tenant_id=sec.local_dev_tenant_id,
-                min_pool_size=min_pool_size,
-                max_pool_size=max(2, max_pool_size // 2),
-                apply_ddl_on_init=False,
-            ),
+            a2a_task_store=pg_a2a,
             memory_bridge=mem,
             security_config=sec,
             telemetry=tel,
@@ -341,12 +349,15 @@ class PersistentAgentHarness:
 
         raw_req_auth = str(env.get("HARNESS_REQUIRE_AUTH", "true")).strip().lower()
         require_auth = raw_req_auth not in ("0", "false", "no", "off")
+        raw_allow_stdio = str(env.get("HARNESS_ALLOW_STDIO_MCP", "true")).strip().lower()
+        allow_stdio = raw_allow_stdio not in ("0", "false", "no", "off")
         sec = overrides.pop(
             "security_config",
             HarnessSecurityConfig(
                 require_auth=require_auth,
                 jwt_secret=env.get("HARNESS_JWT_SECRET"),
                 local_dev_tenant_id=env.get("HARNESS_DEFAULT_TENANT_ID", "local"),
+                allow_stdio_mcp_registration=allow_stdio,
             ),
         )
 
@@ -524,22 +535,42 @@ class PersistentAgentHarness:
         return is_ready, details
 
     async def stop(self, *, drain_timeout_seconds: float = 15.0) -> None:
+        teardown_steps = []
         if self._started and not self._draining:
-            await self.begin_drain(timeout_seconds=drain_timeout_seconds)
+            teardown_steps.append(
+                lambda: self.begin_drain(timeout_seconds=drain_timeout_seconds)
+            )
         else:
-            await self.scheduler.stop()
-            await self.recovery_supervisor.stop()
-        for _app, runner in list(self._runners.values()):
-            await runner.close()
+            teardown_steps.append(self.scheduler.stop)
+            teardown_steps.append(self.recovery_supervisor.stop)
+
+        runners_to_close = [runner for _app, runner in list(self._runners.values())]
         self._runners.clear()
-        await self.mcp_toolset.close()
-        await self.a2a_registry.close()
-        await self.memory_bridge.close()
+        for r in runners_to_close:
+            teardown_steps.append(r.close)
+
+        teardown_steps.extend(
+            [
+                self.mcp_toolset.close,
+                self.a2a_registry.close,
+                self.memory_bridge.close,
+            ]
+        )
         if hasattr(self.a2a_task_store, "close"):
-            await getattr(self.a2a_task_store, "close")()
-        await self.store.close()
+            teardown_steps.append(getattr(self.a2a_task_store, "close"))
+        teardown_steps.append(self.store.close)
+
+        first_err: Exception | None = None
+        for step in teardown_steps:
+            try:
+                await step()
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
         self._started = False
         self._draining = False
+        if first_err is not None:
+            raise first_err
 
     async def resolve_domain_scope(
         self, *, tenant_id: str, domain_id: str
@@ -587,6 +618,8 @@ class PersistentAgentHarness:
             _old_app, old_runner = self._runners.pop(sk)
             await old_runner.close()
 
+        from .registries import NonClosingToolsetView
+
         remote_agents = await self.a2a_registry.build_subagents(
             tenant_id=tenant_id,
             app_name=self.app_name,
@@ -597,7 +630,7 @@ class PersistentAgentHarness:
             model=self.model,
             ops=self.ops,
             memory_bridge=self.memory_bridge,
-            mcp_toolset=self.mcp_toolset,
+            mcp_toolset=NonClosingToolsetView(self.mcp_toolset),
             permission_gate=self.permission_gate,
             sandbox_driver=self.sandbox_driver,
             verify_command_fn=self.verify_task_with_sandbox_command if self.sandbox_driver is not None else None,
@@ -632,52 +665,6 @@ class PersistentAgentHarness:
             raise HarnessDrainingError(
                 f"Harness '{self.app_name}' is draining for graceful shutdown; retry against another replica."
             )
-        principal, eff_tenant = self.ops.require_principal(
-            (
-                HarnessRole.TENANT_OPERATOR,
-                HarnessRole.AGENT_CALLER,
-                HarnessRole.HUMAN_APPROVER,
-                HarnessRole.WEBHOOK_INGEST,
-            ),
-            app_name=self.app_name,
-        )
-        if eff_tenant == "*":
-            raise ValueError("Agent execution requires a specific tenant scope, not '*'.")
-
-        active_domain: DomainGroupRecord | None = None
-        if domain_id:
-            active_domain = await self.resolve_domain_scope(
-                tenant_id=eff_tenant, domain_id=domain_id
-            )
-        else:
-            active_domain = get_current_domain_scope()
-
-        eff_user = (user_id or principal.subject).strip()
-        eff_session = (session_id or f"sess_{uuid.uuid4().hex[:12]}").strip()
-        content = (
-            types.Content(role="user", parts=[types.Part.from_text(text=user_message)])
-            if isinstance(user_message, str)
-            else user_message
-        )
-
-        existing = await self.memory_bridge.session_service.get_session(
-            app_name=self.app_name, user_id=eff_user, session_id=eff_session
-        )
-        if existing is None:
-            await self.memory_bridge.session_service.create_session(
-                app_name=self.app_name, user_id=eff_user, session_id=eff_session
-            )
-
-        _app, runner = await self._get_or_build_runner(
-            eff_tenant, domain_group=active_domain
-        )
-        inherited_path = tuple(call_path) if call_path is not None else get_current_a2a_call_path()
-        active_path = (
-            inherited_path
-            if self.app_name in inherited_path
-            else (*inherited_path, self.app_name)
-        )
-
         self._inflight_turns += 1
         self._drain_idle_event.clear()
         self.telemetry.metrics.set_gauge(
@@ -687,6 +674,52 @@ class PersistentAgentHarness:
             help_text="Number of currently executing ADK agent turns",
         )
         try:
+            principal, eff_tenant = self.ops.require_principal(
+                (
+                    HarnessRole.TENANT_OPERATOR,
+                    HarnessRole.AGENT_CALLER,
+                    HarnessRole.HUMAN_APPROVER,
+                    HarnessRole.WEBHOOK_INGEST,
+                ),
+                app_name=self.app_name,
+            )
+            if eff_tenant == "*":
+                raise ValueError("Agent execution requires a specific tenant scope, not '*'.")
+
+            active_domain: DomainGroupRecord | None = None
+            if domain_id:
+                active_domain = await self.resolve_domain_scope(
+                    tenant_id=eff_tenant, domain_id=domain_id
+                )
+            else:
+                active_domain = get_current_domain_scope()
+
+            eff_user = (user_id or principal.subject).strip()
+            eff_session = (session_id or f"sess_{uuid.uuid4().hex[:12]}").strip()
+            content = (
+                types.Content(role="user", parts=[types.Part.from_text(text=user_message)])
+                if isinstance(user_message, str)
+                else user_message
+            )
+
+            existing = await self.memory_bridge.session_service.get_session(
+                app_name=self.app_name, user_id=eff_user, session_id=eff_session
+            )
+            if existing is None:
+                await self.memory_bridge.session_service.create_session(
+                    app_name=self.app_name, user_id=eff_user, session_id=eff_session
+                )
+
+            _app, runner = await self._get_or_build_runner(
+                eff_tenant, domain_group=active_domain
+            )
+            inherited_path = tuple(call_path) if call_path is not None else get_current_a2a_call_path()
+            active_path = (
+                inherited_path
+                if self.app_name in inherited_path
+                else (*inherited_path, self.app_name)
+            )
+
             with domain_scope_context(active_domain):
                 with a2a_call_path_context(active_path):
                     async for event in runner.run_async(
@@ -839,6 +872,7 @@ class PersistentAgentHarness:
             user_message=resume_msg,
             session_id=ticket.session_id,
             user_id=ticket.user_id,
+            domain_id=ticket.domain_id,
         )
         return ticket, res
 

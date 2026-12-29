@@ -9,11 +9,28 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md ./
-COPY src ./src
-
 RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --upgrade pip \
-    && /opt/venv/bin/pip install ".[postgres,redis,otlp]"
+    && /opt/venv/bin/pip install --upgrade pip hatchling \
+    && /opt/venv/bin/pip install \
+        "google-adk[a2a]>=2.8.0" \
+        "agentic-composite-memory>=0.7.0" \
+        "a2a-sdk>=1.1.2" \
+        "mcp>=1.2.0" \
+        "aiosqlite>=0.20.0" \
+        "fastapi>=0.111.0" \
+        "uvicorn>=0.30.0" \
+        "httpx>=0.27.0" \
+        "pydantic>=2.7.0" \
+        "pyjwt>=2.8.0" \
+        "opentelemetry-api>=1.25.0" \
+        "opentelemetry-sdk>=1.25.0" \
+        "asyncpg>=0.29.0" \
+        "redis>=5.0.0" \
+        "opentelemetry-exporter-otlp-proto-http>=1.25.0" \
+        pytest
+
+COPY src ./src
+RUN /opt/venv/bin/pip install --no-deps --no-build-isolation .
 
 FROM python:3.11-slim AS runtime
 

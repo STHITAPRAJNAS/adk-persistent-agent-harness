@@ -164,7 +164,11 @@ class ControlPlaneStorePort(abc.ABC):
 
     @abc.abstractmethod
     async def list_due_schedules(
-        self, *, now_epoch: float | None = None, limit: int = 50
+        self,
+        *,
+        tenant_id: str = "*",
+        now_epoch: float | None = None,
+        limit: int = 50,
     ) -> PaginatedList[ScheduleRecord]: ...
 
     @abc.abstractmethod
@@ -202,7 +206,11 @@ class ControlPlaneStorePort(abc.ABC):
 
     @abc.abstractmethod
     async def expire_overdue_hitl_tickets(
-        self, *, now_epoch: float | None = None, limit: int = 50
+        self,
+        *,
+        tenant_id: str = "*",
+        now_epoch: float | None = None,
+        limit: int = 50,
     ) -> list[HitlTicketRecord]: ...
 
     # Dynamic A2A & MCP Registries
@@ -1127,14 +1135,24 @@ class DurableSqliteControlStore(ControlPlaneStorePort):
         return PaginatedList[ScheduleRecord](items=sliced, limit=eff_limit, truncated=truncated)
 
     async def list_due_schedules(
-        self, *, now_epoch: float | None = None, limit: int = 50
+        self,
+        *,
+        tenant_id: str = "*",
+        now_epoch: float | None = None,
+        limit: int = 50,
     ) -> PaginatedList[ScheduleRecord]:
         conn = await self._get_conn()
         eff_limit = max(1, int(limit))
         now = float(now_epoch if now_epoch is not None else time.time())
+        clauses = ["enabled = 1", "next_fire_epoch <= ?"]
+        params: list[Any] = [now]
+        if tenant_id != "*":
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        params.append(eff_limit + 1)
         async with conn.execute(
-            "SELECT payload_json FROM harness_schedules WHERE enabled = 1 AND next_fire_epoch <= ? ORDER BY next_fire_epoch ASC LIMIT ?",
-            (now, eff_limit + 1),
+            f"SELECT payload_json FROM harness_schedules WHERE {' AND '.join(clauses)} ORDER BY next_fire_epoch ASC LIMIT ?",
+            tuple(params),
         ) as cur:
             rows = await cur.fetchall()
         sliced, truncated = _paginate(
@@ -1330,17 +1348,27 @@ class DurableSqliteControlStore(ControlPlaneStorePort):
         return PaginatedList[HitlTicketRecord](items=sliced, limit=eff_limit, truncated=truncated)
 
     async def expire_overdue_hitl_tickets(
-        self, *, now_epoch: float | None = None, limit: int = 50
+        self,
+        *,
+        tenant_id: str = "*",
+        now_epoch: float | None = None,
+        limit: int = 50,
     ) -> list[HitlTicketRecord]:
         conn = await self._get_conn()
         now = float(now_epoch if now_epoch is not None else time.time())
         expired: list[HitlTicketRecord] = []
+        clauses = ["status = 'PENDING'", "sla_expires_epoch <= ?"]
+        params: list[Any] = [now]
+        if tenant_id != "*":
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        params.append(max(1, int(limit)))
         async with self._tx_lock:
             await conn.execute("BEGIN IMMEDIATE")
             try:
                 async with conn.execute(
-                    "SELECT payload_json FROM harness_hitl_tickets WHERE status = 'PENDING' AND sla_expires_epoch <= ? LIMIT ?",
-                    (now, max(1, int(limit))),
+                    f"SELECT payload_json FROM harness_hitl_tickets WHERE {' AND '.join(clauses)} LIMIT ?",
+                    tuple(params),
                 ) as cur:
                     rows = await cur.fetchall()
                 for r in rows:
@@ -1968,10 +1996,30 @@ class DurableA2aTaskStore(TaskStore):
     `completed`, `failed`, `canceled`) across container restarts and multi-hop resumptions.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        default_tenant_id: str = "local",
+        require_auth: bool = False,
+    ) -> None:
         self.db_path = Path(db_path)
+        self.default_tenant_id = default_tenant_id
+        self.require_auth = require_auth
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+
+    def _effective_tenant(self) -> str:
+        from .security import HarnessAuthorizationError, get_current_harness_principal
+
+        principal = get_current_harness_principal()
+        if principal is None:
+            if self.require_auth:
+                raise HarnessAuthorizationError("Authentication required for A2A TaskStore.")
+            return self.default_tenant_id
+        if principal.tenant_id != "*":
+            return principal.tenant_id
+        return self.default_tenant_id
 
     async def initialize(self) -> None:
         if self._conn is not None:
@@ -1987,6 +2035,7 @@ class DurableA2aTaskStore(TaskStore):
             """
             CREATE TABLE IF NOT EXISTS harness_a2a_tasks (
                 task_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL DEFAULT 'local',
                 context_id TEXT NOT NULL,
                 status_state INTEGER NOT NULL,
                 updated_at_epoch REAL NOT NULL,
@@ -1994,8 +2043,14 @@ class DurableA2aTaskStore(TaskStore):
             )
             """
         )
+        async with conn.execute("PRAGMA table_info(harness_a2a_tasks)") as info_cur:
+            cols = {str(r["name"]) for r in await info_cur.fetchall()}
+        if "tenant_id" not in cols:
+            await conn.execute(
+                "ALTER TABLE harness_a2a_tasks ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local'"
+            )
         await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_harness_a2a_ctx ON harness_a2a_tasks (context_id, updated_at_epoch DESC)"
+            "CREATE INDEX IF NOT EXISTS idx_harness_a2a_ctx ON harness_a2a_tasks (tenant_id, context_id, updated_at_epoch DESC)"
         )
         self._conn = conn
 
@@ -2021,6 +2076,7 @@ class DurableA2aTaskStore(TaskStore):
     ) -> None:
         _ = context
         conn = await self._get_conn()
+        tenant_id = self._effective_tenant()
         serialized = json_format.MessageToJson(task, preserving_proto_field_name=True)
         state_int = int(task.status.state) if task.HasField("status") else 0
         now = time.time()
@@ -2030,15 +2086,16 @@ class DurableA2aTaskStore(TaskStore):
                 await conn.execute(
                     """
                     INSERT INTO harness_a2a_tasks
-                        (task_id, context_id, status_state, updated_at_epoch, task_proto_json)
-                    VALUES (?, ?, ?, ?, ?)
+                        (task_id, tenant_id, context_id, status_state, updated_at_epoch, task_proto_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(task_id) DO UPDATE SET
                         context_id = excluded.context_id,
                         status_state = excluded.status_state,
                         updated_at_epoch = excluded.updated_at_epoch,
                         task_proto_json = excluded.task_proto_json
+                    WHERE harness_a2a_tasks.tenant_id = excluded.tenant_id
                     """,
-                    (task.id, task.context_id, state_int, now, serialized),
+                    (task.id, tenant_id, task.context_id, state_int, now, serialized),
                 )
                 await conn.execute("COMMIT")
             except Exception:
@@ -2050,9 +2107,10 @@ class DurableA2aTaskStore(TaskStore):
     ) -> a2a_pb2.Task | None:
         _ = context
         conn = await self._get_conn()
+        tenant_id = self._effective_tenant()
         async with conn.execute(
-            "SELECT task_proto_json FROM harness_a2a_tasks WHERE task_id = ?",
-            (task_id,),
+            "SELECT task_proto_json FROM harness_a2a_tasks WHERE task_id = ? AND tenant_id = ?",
+            (task_id, tenant_id),
         ) as cur:
             row = await cur.fetchone()
         if row is None:
@@ -2064,11 +2122,13 @@ class DurableA2aTaskStore(TaskStore):
     ) -> None:
         _ = context
         conn = await self._get_conn()
+        tenant_id = self._effective_tenant()
         async with self._lock:
             await conn.execute("BEGIN IMMEDIATE")
             try:
                 await conn.execute(
-                    "DELETE FROM harness_a2a_tasks WHERE task_id = ?", (task_id,)
+                    "DELETE FROM harness_a2a_tasks WHERE task_id = ? AND tenant_id = ?",
+                    (task_id, tenant_id),
                 )
                 await conn.execute("COMMIT")
             except Exception:
@@ -2082,11 +2142,12 @@ class DurableA2aTaskStore(TaskStore):
     ) -> a2a_pb2.ListTasksResponse:
         _ = context
         conn = await self._get_conn()
+        tenant_id = self._effective_tenant()
         page_size = int(params.page_size) if params.page_size > 0 else 50
         offset = int(params.page_token) if str(params.page_token).isdigit() else 0
 
-        clauses: list[str] = []
-        sql_params: list[Any] = []
+        clauses: list[str] = ["tenant_id = ?"]
+        sql_params: list[Any] = [tenant_id]
         if params.context_id:
             clauses.append("context_id = ?")
             sql_params.append(params.context_id)

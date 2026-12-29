@@ -698,6 +698,8 @@ async def run_fintech_secops_proving_ground(
     safety_vectors: dict[str, bool] = {}
 
     async with AsyncExitStack() as stack:
+        stack.push_async_callback(auditor_a2a_harness.stop)
+        stack.push_async_callback(threat_a2a_harness.stop)
         await stack.enter_async_context(threat_asgi.router.lifespan_context(threat_asgi))
         await stack.enter_async_context(auditor_asgi.router.lifespan_context(auditor_asgi))
         await stack.enter_async_context(fastapi_app.router.lifespan_context(fastapi_app))
@@ -820,14 +822,14 @@ async def run_fintech_secops_proving_ground(
                 external_channel_ref="#payments-war-room",
                 watch_mode=ChannelWatchMode.WATCH_ALL,
             )
-        chatter_out = await harness.channel_gateway.ingest_webhook_event(
-            tenant_id="fintech_prod",
-            channel_id=war_room.channel_id,
-            event_id="ev_slack_lunch_1",
-            sender_id="dev_42",
-            message_text="Anyone up for lunch at 12:30?",
-            is_direct_mention=False,
-        )
+            chatter_out = await harness.channel_gateway.ingest_webhook_event(
+                tenant_id="fintech_prod",
+                channel_id=war_room.channel_id,
+                event_id="ev_slack_lunch_1",
+                sender_id="dev_42",
+                message_text="Anyone up for lunch at 12:30?",
+                is_direct_mention=False,
+            )
         watch_chatter_suppressed = bool(chatter_out["suppressed_quiet"])
 
         anomaly_flag = {"active": True}
@@ -1229,9 +1231,6 @@ async def run_fintech_secops_proving_ground(
             "harness_list_federated_capabilities", {}
         )
         spans_cnt = len(harness.telemetry.finished_spans())
-
-    await threat_a2a_harness.stop()
-    await auditor_a2a_harness.stop()
 
     return ProvingGroundReport(
         goal_id=goal_id,

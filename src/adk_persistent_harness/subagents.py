@@ -145,14 +145,21 @@ def build_harness_tools(
         lease_seconds: float = 60.0,
     ) -> dict[str, Any]:
         """Renew worker lease and persist JSON checkpoint state for an in-flight long-running task."""
-        parsed = json.loads(checkpoint_json) if checkpoint_json.strip() else {}
-        rec = await ops.checkpoint_task(
-            task_id=task_id,
-            worker_id=worker_id,
-            checkpoint=parsed,
-            lease_seconds=lease_seconds,
-        )
-        return rec.model_dump(mode="json")
+        try:
+            parsed = json.loads(checkpoint_json) if checkpoint_json.strip() else {}
+            rec = await ops.checkpoint_task(
+                task_id=task_id,
+                worker_id=worker_id,
+                checkpoint=parsed,
+                lease_seconds=lease_seconds,
+            )
+            return rec.model_dump(mode="json")
+        except (ValueError, json.JSONDecodeError) as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "remediation": "Ensure the task is claimed via claim_ready_task (status=RUNNING) and checkpoint_json is valid JSON.",
+            }
 
     async def submit_task_for_verification(
         task_id: str,
@@ -160,11 +167,18 @@ def build_harness_tools(
         worker_id: str = "worker_subagent",
     ) -> dict[str, Any]:
         """Submit completed task output. Tasks with acceptance_criteria transition to AWAITING_VERIFICATION."""
-        parsed = json.loads(output_json) if output_json.strip() else {}
-        rec = await ops.submit_task_output(
-            task_id=task_id, worker_id=worker_id, output_payload=parsed
-        )
-        return rec.model_dump(mode="json")
+        try:
+            parsed = json.loads(output_json) if output_json.strip() else {}
+            rec = await ops.submit_task_output(
+                task_id=task_id, worker_id=worker_id, output_payload=parsed
+            )
+            return rec.model_dump(mode="json")
+        except (ValueError, json.JSONDecodeError) as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "remediation": "Call claim_ready_task first so the task is RUNNING before calling submit_task_for_verification.",
+            }
 
     async def verify_task_against_criteria(
         task_id: str,
@@ -204,13 +218,15 @@ def build_harness_tools(
         return rec.model_dump(mode="json")
 
     async def run_recovery_lease_sweep() -> dict[str, Any]:
-        """Reclaim expired zombie worker leases and expire overdue HITL approval SLAs."""
+        """Reclaim expired zombie worker leases and expire overdue HITL approval SLAs for the active tenant."""
         from .models import HarnessRole
 
-        ops.require_principal(
+        _p, eff_tenant = ops.require_principal(
             (HarnessRole.TENANT_OPERATOR, HarnessRole.AGENT_CALLER), app_name=app_name
         )
-        return await ops.recovery_supervisor.sweep_expired_leases_and_slas()
+        return await ops.recovery_supervisor.sweep_expired_leases_and_slas(
+            tenant_id=eff_tenant
+        )
 
     async def record_shift_handover(
         completed_summary: str,

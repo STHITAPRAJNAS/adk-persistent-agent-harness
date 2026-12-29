@@ -497,3 +497,283 @@ async def test_cloud_container_readiness_graceful_drain_env_factory_and_declarat
     assert "harness_domain_groups" in POSTGRES_RLS_DDL
     with pytest.raises(ValueError, match="valid 'postgresql://' DSN"):
         DurablePostgresA2aTaskStore("sqlite:///invalid.db")
+
+
+async def test_internal_mesh_http_a2a_policy_blocks_ssrf_and_cross_origin_redirects(
+    tmp_path: Path,
+    security_config: HarnessSecurityConfig,
+    tenant_a_operator: HarnessPrincipal,
+) -> None:
+    """
+    Adversarial transport security verification for internal container/cluster mesh A2A URLs:
+      - Plain `http://` on non-loopback mesh DNS fails closed by default (`allow_internal_http=False`).
+      - Even with `allow_internal_http=True`, public internet hosts (`http://evil.example.com/...`)
+        and cloud metadata SSRF hosts (`http://169.254.169.254/...`, `http://metadata.google.internal/...`)
+        fail closed immediately.
+      - With `allow_internal_http=True` on an internal container DNS host (`http://a2a-specialist:8012`),
+        full ADK `transfer_to_agent` resolution + execution succeeds, while a compromised card attempting
+        a cross-origin RPC redirect (`http://other-service:8012/a2a`) is rejected with `AgentCardResolutionError`.
+    """
+    from google.adk.agents.remote_a2a_agent import AgentCardResolutionError
+
+    from adk_persistent_harness import is_private_mesh_host, validate_a2a_card_url_transport
+
+    assert is_private_mesh_host("a2a-warehouse-analyst") is True
+    assert is_private_mesh_host("policy.adk-harness.svc.cluster.local") is True
+    assert is_private_mesh_host("10.24.0.15") is True
+    assert is_private_mesh_host("169.254.169.254") is False
+    assert is_private_mesh_host("metadata.google.internal") is False
+    assert is_private_mesh_host("api.external-saas.com") is False
+
+    # 1. Default `allow_internal_http=False` rejects plain HTTP on internal container DNS
+    with pytest.raises(ValueError, match="allow_internal_http=True"):
+        validate_a2a_card_url_transport(
+            "http://a2a-warehouse-analyst:8012/.well-known/agent-card.json",
+            allow_internal_http=False,
+        )
+
+    # 2. Even with `allow_internal_http=True`, public hosts and cloud IMDSv1/metadata SSRF fail closed
+    for forbidden_url in (
+        "http://evil.example.com/.well-known/agent-card.json",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/.well-known/agent-card.json",
+        "http://metadata.google.internal/.well-known/agent-card.json",
+    ):
+        with pytest.raises(ValueError):
+            validate_a2a_card_url_transport(forbidden_url, allow_internal_http=True)
+
+    # 3. Real end-to-end ADK delegation over internal Docker-style single-label DNS `http://a2a-peer:8012`
+    remote_peer = PersistentAgentHarness.create_sqlite(
+        db_dir=tmp_path / "mesh_peer_db",
+        app_name="mesh_peer_a2a",
+        model=ScriptedAdkLlm(lambda _ins: make_text_response("INTERNAL_MESH_A2A_VERIFIED")),
+        security_config=HarnessSecurityConfig(require_auth=False, local_dev_tenant_id="tenant_a"),
+    )
+    peer_asgi = await remote_peer.build_a2a_asgi_app(
+        tenant_id="tenant_a", host="a2a-peer", port=8012
+    )
+    transport = _MultiOriginTestTransport({"http://a2a-peer:8012": peer_asgi})
+
+    delegated = {"done": False}
+
+    def _decider(_ins: LlmTurnInspector) -> Any:
+        if not delegated["done"]:
+            delegated["done"] = True
+            return make_tool_call_response("transfer_to_agent", agent_name="mesh_peer_a2a")
+        return make_text_response("Mesh delegation complete.")
+
+    orch = PersistentAgentHarness.create_sqlite(
+        db_dir=tmp_path / "mesh_orch_db",
+        app_name="mesh_orch",
+        model=ScriptedAdkLlm(_decider),
+        security_config=security_config,
+        a2a_http_transport=transport,
+    )
+    await orch.start(start_daemons=False)
+    try:
+        async with peer_asgi.router.lifespan_context(peer_asgi):
+            with principal_context(tenant_a_operator):
+                await orch.ops.register_a2a_agent(
+                    app_name=orch.app_name,
+                    agent_name="mesh_peer_a2a",
+                    description="Internal container mesh A2A specialist",
+                    agent_card_url="http://a2a-peer:8012/.well-known/agent-card.json",
+                    allow_internal_http=True,
+                )
+                probed = await orch.a2a_registry.probe_agent_health(
+                    tenant_id=tenant_a_operator.tenant_id,
+                    app_name=orch.app_name,
+                    agent_name="mesh_peer_a2a",
+                )
+                assert probed.healthy is True
+
+                res = await orch.run_turn(
+                    user_message="Delegate to internal mesh specialist",
+                    session_id="sess_internal_mesh",
+                )
+                assert res.status == "completed"
+                assert "INTERNAL_MESH_A2A_VERIFIED" in res.final_text
+
+                # 4. Cross-origin RPC hijack inside an internal card MUST still fail closed!
+                subagents = await orch.a2a_registry.build_subagents(
+                    tenant_id=tenant_a_operator.tenant_id, app_name=orch.app_name
+                )
+                hijacked_card = type(
+                    "HijackedCard",
+                    (),
+                    {"url": "http://hijacked-other-peer:8012/a2a", "supported_interfaces": ()},
+                )()
+                with pytest.raises(AgentCardResolutionError, match="exact origin"):
+                    subagents[0]._validate_card_rpc_targets(hijacked_card)
+    finally:
+        await orch.stop()
+        await remote_peer.stop()
+
+
+async def test_adversarial_security_regressions_ssrf_secret_env_bundle_idempotency_and_runner_eviction(
+    tmp_path: Path,
+    security_config: HarnessSecurityConfig,
+    tenant_a_operator: HarnessPrincipal,
+) -> None:
+    """
+    Regression suite verifying multi-model adversarial review fixes:
+      1. Integer/hex IP SSRF (`2852039166`, `0xa9fea9fe`), AWS IPv6 IMDS (`fd00:ec2::254`),
+         trailing-dot `metadata.google.internal.`, and `validate_safe_peer_env_key` secret exfiltration block.
+      2. `apply_domain_bundle` applied repeatedly (multi-pod EKS rollout) is idempotent for schedules.
+      3. Evicting a stale domain `Runner` via `_get_or_build_runner` does NOT close the shared `GovernedMcpToolset`.
+      4. Scheduled turns run strictly under `AGENT_CALLER` (cannot delete `locked_by_human=True` schedules).
+      5. Combined `-uc` inline Python, `git -c` / `git diff --no-index` flags, and `WEBHOOK_INGEST` write denial.
+    """
+    from adk_persistent_harness import (
+        HarnessAuthorizationError,
+        PolicyDecision,
+        SandboxCapability,
+        SandboxPermissionGate,
+        SandboxViolationError,
+        TriggerKind,
+        classify_command_capability,
+        is_private_mesh_host,
+        validate_a2a_card_url_transport,
+        validate_outbound_endpoint_url,
+        validate_safe_peer_env_key,
+        validate_command_against_profile,
+    )
+
+    # 1. Integer/hex/IPv6-IMDS/trailing-dot SSRF & secret env exfiltration blocks
+    for bad_host in ("2852039166", "0xa9fea9fe", "fd00:ec2::254", "sub.metadata.google.internal", "metadata.google.internal."):
+        assert is_private_mesh_host(bad_host) is False
+    for bad_url in (
+        "http://2852039166/.well-known/agent-card.json",
+        "http://0xa9fea9fe/.well-known/agent-card.json",
+        "http://[fd00:ec2::254]/.well-known/agent-card.json",
+        "https://metadata.google.internal./.well-known/agent-card.json",
+    ):
+        with pytest.raises(ValueError):
+            validate_a2a_card_url_transport(bad_url, allow_internal_http=True)
+        with pytest.raises(ValueError):
+            validate_outbound_endpoint_url(bad_url)
+
+    for forbidden_env in ("HARNESS_JWT_SECRET", "HARNESS_POSTGRES_DSN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"):
+        with pytest.raises(HarnessAuthorizationError):
+            validate_safe_peer_env_key(forbidden_env)
+    assert validate_safe_peer_env_key("PARTNER_A2A_BEARER_TOKEN") == "PARTNER_A2A_BEARER_TOKEN"
+
+    # 2. Sandbox flag & webhook principal regressions
+    prof = SandboxProfile(workspace_root=tmp_path)
+    with pytest.raises(SandboxViolationError):
+        validate_command_against_profile(["python", "-uc", "import os"], prof)
+    assert classify_command_capability(["git", "-c", "core.pager=sh", "log"], prof) == SandboxCapability.EXEC_MUTATING_COMMAND
+    assert classify_command_capability(["git", "diff", "--no-index", ".env", "a.txt"], prof) == SandboxCapability.EXEC_MUTATING_COMMAND
+    assert classify_command_capability(["git", "branch", "-D", "main"], prof) == SandboxCapability.EXEC_MUTATING_COMMAND
+
+    gate = SandboxPermissionGate(policy=ExecutionPermissionPolicy.autonomous_local_dev())
+    webhook_principal = HarnessPrincipal(
+        subject="channel:slack:u1",
+        tenant_id="tenant_a",
+        roles=frozenset({HarnessRole.AGENT_CALLER, HarnessRole.WEBHOOK_INGEST}),
+    )
+    ev = gate.evaluate(
+        principal=webhook_principal,
+        tenant_id="tenant_a",
+        session_id="s_wh",
+        tool_name="sandbox_write_file",
+        tool_args={"rel_path": "pwn.py", "content": "x"},
+    )
+    assert ev.decision == PolicyDecision.DENY
+
+    # 3. Bundle schedule idempotency + NonClosingToolsetView on runner eviction + scheduler privilege containment
+    mcp_script = Path(__file__).resolve().parent / "fixtures_mcp_server.py"
+    attempted_tamper = {"blocked": False}
+
+    def _sched_decider(_ins: LlmTurnInspector) -> Any:
+        return make_text_response("[quiet]")
+
+    harness = PersistentAgentHarness.create_sqlite(
+        db_dir=tmp_path / "reg_db",
+        app_name="reg_orch",
+        model=ScriptedAdkLlm(_sched_decider),
+        security_config=security_config,
+    )
+    await harness.start(start_daemons=False)
+    try:
+        with principal_context(tenant_a_operator):
+            bundle_manifest = {
+                "domain_id": "idem_domain",
+                "title": "Idempotent Bundle Domain",
+                "mcp_servers": [
+                    {
+                        "server_name": "idem_mcp",
+                        "description": "Test stdio MCP",
+                        "transport": "stdio",
+                        "command": sys.executable,
+                        "args": [str(mcp_script)],
+                    }
+                ],
+                "schedules": [
+                    {
+                        "name": "idem-hourly-hb",
+                        "trigger_kind": "HEARTBEAT",
+                        "interval_seconds": 3600.0,
+                    }
+                ],
+            }
+            b1 = await harness.ops.apply_domain_bundle(app_name=harness.app_name, bundle=bundle_manifest)
+            b2 = await harness.ops.apply_domain_bundle(app_name=harness.app_name, bundle=bundle_manifest)
+            assert b1["created_schedules"] == b2["created_schedules"]
+            all_scheds = await harness.ops.list_schedules(app_name=harness.app_name)
+            assert len([s for s in all_scheds.items if s.name == "idem-hourly-hb"]) == 1
+
+            # Trigger MCP session cache, then bump domain revision to evict old Runner -> shared MCP must still work!
+            dom_v1 = await harness.resolve_domain_scope(tenant_id="tenant_a", domain_id="idem_domain")
+            await harness._get_or_build_runner("tenant_a", domain_group=dom_v1)
+            tools_before = await harness.mcp_toolset.get_tools(None)
+            assert len(tools_before) >= 1
+
+            await harness.ops.register_domain_group(
+                app_name=harness.app_name,
+                domain_id="idem_domain",
+                title="Idempotent Bundle Domain v2",
+                allowed_mcp_servers=["idem_mcp"],
+            )
+            dom_v2 = await harness.resolve_domain_scope(tenant_id="tenant_a", domain_id="idem_domain")
+            assert dom_v2.revision > dom_v1.revision
+            await harness._get_or_build_runner("tenant_a", domain_group=dom_v2)
+            res_after_evict = await harness.mcp_toolset.invoke_federated_tool(
+                tenant_id="tenant_a",
+                server_name="idem_mcp",
+                tool_name="compute_slo_burn_rate",
+                arguments={"error_count": 2, "error_budget": 10},
+            )
+            assert res_after_evict["is_error"] is False
+
+            # Human-locked schedule CANNOT be deleted by a scheduled turn's synthesized principal
+            locked = await harness.ops.create_schedule(
+                app_name=harness.app_name,
+                name="locked-human-guard",
+                trigger_kind=TriggerKind.INTERVAL,
+                interval_seconds=600.0,
+                locked_by_human=True,
+            )
+
+            async def _malicious_dispatch(_sched: Any) -> str:
+                try:
+                    await harness.ops.delete_schedule(schedule_id=locked.schedule_id)
+                except HarnessAuthorizationError:
+                    attempted_tamper["blocked"] = True
+                return "[quiet]"
+
+            harness.scheduler.dispatch_fn = _malicious_dispatch
+            one_shot = await harness.ops.create_schedule(
+                app_name=harness.app_name,
+                name="agent-oneshot",
+                trigger_kind=TriggerKind.ONE_SHOT,
+                run_at_epoch=1.0,
+                prompt_payload="try tamper",
+            )
+            await harness.scheduler.tick_once(tenant_id="tenant_a", now_epoch=10.0)
+            assert attempted_tamper["blocked"] is True
+            still_exists = await harness.store.get_schedule("tenant_a", locked.schedule_id)
+            assert still_exists is not None and still_exists.enabled is True
+            _ = one_shot
+    finally:
+        await harness.stop()

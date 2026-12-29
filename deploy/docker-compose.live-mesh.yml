@@ -1,0 +1,277 @@
+services:
+  harness-pg16:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: harness_admin
+      POSTGRES_PASSWORD: pg_super_local_mesh_pw
+      POSTGRES_DB: adk_harness_mesh
+    ports:
+      - "127.0.0.1:15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harness_admin -d adk_harness_mesh"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  pg-rls-bootstrap:
+    image: pgvector/pgvector:pg16
+    depends_on:
+      harness-pg16:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: pg_super_local_mesh_pw
+    command:
+      - "bash"
+      - "-c"
+      - |
+        psql -h harness-pg16 -U harness_admin -d adk_harness_mesh -v ON_ERROR_STOP=1 <<'SQL'
+        DO $$$$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'harness_rls_app') THEN
+            CREATE ROLE harness_rls_app LOGIN PASSWORD 'harness_rls_pw' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+          END IF;
+        END $$$$;
+        GRANT ALL PRIVILEGES ON SCHEMA public TO harness_rls_app;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO harness_rls_app;
+        SQL
+
+  mcp-policy-kb:
+    image: adk-persistent-harness-mesh:0.4.0
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m,uid=10001,gid=10001,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["python", "-m", "adk_persistent_harness.scenarios.mcp_servers.enterprise_policy_kb_mcp_server"]
+    command: ["--transport", "http", "--host", "0.0.0.0", "--port", "9101"]
+    ports:
+      - "127.0.0.1:19101:9101"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',9101),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mcp-warehouse-kb:
+    image: adk-persistent-harness-mesh:0.4.0
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      WAREHOUSE_DB_PATH: /tmp/ops_warehouse.sqlite3
+    entrypoint: ["python", "-m", "adk_persistent_harness.scenarios.mcp_servers.ops_warehouse_kb_mcp_server"]
+    command: ["--transport", "http", "--host", "0.0.0.0", "--port", "9102", "--db-path", "/tmp/ops_warehouse.sqlite3"]
+    ports:
+      - "127.0.0.1:19102:9102"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',9102),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mcp-code-audit-kb:
+    image: adk-persistent-harness-mesh:0.4.0
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m,uid=10001,gid=10001,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["python", "-m", "adk_persistent_harness.scenarios.mcp_servers.codebase_audit_kb_mcp_server"]
+    command: ["--transport", "http", "--host", "0.0.0.0", "--port", "9103"]
+    ports:
+      - "127.0.0.1:19103:9103"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',9103),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  a2a-policy-researcher:
+    image: adk-persistent-harness-mesh:0.4.0
+    depends_on:
+      pg-rls-bootstrap:
+        condition: service_completed_successfully
+      mcp-policy-kb:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_NUM_CTX: "8192"
+      HARNESS_MODEL: ollama/qwen3:8b
+      HARNESS_PUBLIC_HOST: a2a-policy-researcher
+      HARNESS_POSTGRES_DSN: postgresql://harness_rls_app:harness_rls_pw@harness-pg16:5432/adk_harness_mesh
+    entrypoint: ["python", "-m", "adk_persistent_harness.scenarios.a2a_specialist_service"]
+    command:
+      - "--role"
+      - "policy_researcher"
+      - "--mcp-url"
+      - "http://mcp-policy-kb:9101/mcp"
+      - "--host"
+      - "0.0.0.0"
+      - "--public-host"
+      - "a2a-policy-researcher"
+      - "--port"
+      - "8011"
+    ports:
+      - "127.0.0.1:18011:8011"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8011/livez', timeout=3).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  a2a-warehouse-analyst:
+    image: adk-persistent-harness-mesh:0.4.0
+    depends_on:
+      pg-rls-bootstrap:
+        condition: service_completed_successfully
+      mcp-warehouse-kb:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_NUM_CTX: "8192"
+      HARNESS_MODEL: ollama/qwen3:8b
+      HARNESS_PUBLIC_HOST: a2a-warehouse-analyst
+      HARNESS_POSTGRES_DSN: postgresql://harness_rls_app:harness_rls_pw@harness-pg16:5432/adk_harness_mesh
+    entrypoint: ["python", "-m", "adk_persistent_harness.scenarios.a2a_specialist_service"]
+    command:
+      - "--role"
+      - "warehouse_analyst"
+      - "--mcp-url"
+      - "http://mcp-warehouse-kb:9102/mcp"
+      - "--host"
+      - "0.0.0.0"
+      - "--public-host"
+      - "a2a-warehouse-analyst"
+      - "--port"
+      - "8012"
+    ports:
+      - "127.0.0.1:18012:8012"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8012/livez', timeout=3).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  a2a-code-auditor:
+    image: adk-persistent-harness-mesh:0.4.0
+    depends_on:
+      pg-rls-bootstrap:
+        condition: service_completed_successfully
+      mcp-code-audit-kb:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_NUM_CTX: "8192"
+      HARNESS_MODEL: ollama/qwen2.5-coder:7b
+      HARNESS_PUBLIC_HOST: a2a-code-auditor
+      HARNESS_POSTGRES_DSN: postgresql://harness_rls_app:harness_rls_pw@harness-pg16:5432/adk_harness_mesh
+    entrypoint: ["python", "-m", "adk_persistent_harness.scenarios.a2a_specialist_service"]
+    command:
+      - "--role"
+      - "code_auditor"
+      - "--mcp-url"
+      - "http://mcp-code-audit-kb:9103/mcp"
+      - "--host"
+      - "0.0.0.0"
+      - "--public-host"
+      - "a2a-code-auditor"
+      - "--port"
+      - "8013"
+    ports:
+      - "127.0.0.1:18013:8013"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8013/livez', timeout=3).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  harness-orchestrator:
+    image: adk-persistent-harness-mesh:0.4.0
+    depends_on:
+      pg-rls-bootstrap:
+        condition: service_completed_successfully
+      a2a-policy-researcher:
+        condition: service_healthy
+      a2a-warehouse-analyst:
+        condition: service_healthy
+      a2a-code-auditor:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+      - /workspace:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0755
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_NUM_CTX: "12288"
+      HARNESS_APP_NAME: docker_mesh_orchestrator
+      HARNESS_MODEL: ollama/qwen3:8b
+      HARNESS_BACKEND: postgres
+      # Orchestrator initializes DDL first via pg_super or granted schema privileges on harness_rls_app (NOSUPERUSER NOBYPASSRLS!)
+      HARNESS_POSTGRES_DSN: postgresql://harness_rls_app:harness_rls_pw@harness-pg16:5432/adk_harness_mesh
+      HARNESS_JWT_SECRET: docker-live-mesh-enterprise-jwt-secret-2026-32b
+      HARNESS_LOG_FORMAT: json
+      HARNESS_WORKSPACE_ROOT: /workspace
+    command:
+      - "serve"
+      - "--host"
+      - "0.0.0.0"
+      - "--public-host"
+      - "harness-orchestrator"
+      - "--port"
+      - "8000"
+      - "--backend"
+      - "postgres"
+      - "--component-role"
+      - "all"
+      - "--json-logs"
+    ports:
+      - "127.0.0.1:18000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 15

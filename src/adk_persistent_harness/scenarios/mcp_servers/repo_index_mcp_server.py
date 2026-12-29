@@ -44,6 +44,19 @@ def _expr_identifier_names(node: ast.AST) -> set[str]:
     return names
 
 
+_EXCLUDED_REPO_DIRS = frozenset(
+    {".SynologyWorkingDirectory", "SynologyDrive", "__pycache__", ".git", ".venv"}
+)
+
+
+def _iter_safe_py_files(target_dir: Path) -> list[Path]:
+    return [
+        p
+        for p in sorted(target_dir.rglob("*.py"))
+        if not any(part in _EXCLUDED_REPO_DIRS for part in p.parts)
+    ]
+
+
 @mcp_server.tool()
 def scan_python_symbols(rel_dir: str = "src", limit: int = 50) -> dict[str, Any]:
     """Parse Python files via `ast` and list classes, functions, parameters, and line ranges."""
@@ -52,7 +65,7 @@ def scan_python_symbols(rel_dir: str = "src", limit: int = 50) -> dict[str, Any]
     eff_limit = max(1, int(limit))
     symbols: list[dict[str, Any]] = []
 
-    for py_file in sorted(target_dir.rglob("*.py")):
+    for py_file in _iter_safe_py_files(target_dir):
         rel_file = py_file.relative_to(_WORKSPACE_ROOT).as_posix()
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel_file)
         for node in tree.body:
@@ -107,7 +120,7 @@ def audit_ast_security_and_precision(rel_dir: str = "src") -> dict[str, Any]:
     target_dir = _resolve_jailed_dir(rel_dir)
     findings: list[dict[str, Any]] = []
 
-    for py_file in sorted(target_dir.rglob("*.py")):
+    for py_file in _iter_safe_py_files(target_dir):
         rel_file = py_file.relative_to(_WORKSPACE_ROOT).as_posix()
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel_file)
 

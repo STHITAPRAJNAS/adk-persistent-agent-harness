@@ -207,7 +207,24 @@ def classify_command_capability(argv: Sequence[str], profile: SandboxProfile) ->
     args = [str(a) for a in argv[1:]]
 
     if stem == "git":
+        dangerous_git_flags = (
+            "-c",
+            "--config-env",
+            "-C",
+            "--git-dir",
+            "--work-tree",
+            "--no-index",
+            "--exec-path",
+            "--upload-pack",
+        )
+        if any(
+            a in dangerous_git_flags or a.startswith(("-c", "-C", "--git-dir=", "--work-tree=", "--exec-path="))
+            for a in args
+        ):
+            return SandboxCapability.EXEC_MUTATING_COMMAND
         sub = next((a for a in args if not a.startswith("-")), "")
+        if sub == "branch" and any(a in ("-D", "-d", "-m", "-M", "-f") for a in args):
+            return SandboxCapability.EXEC_MUTATING_COMMAND
         if sub in profile.network_git_subcommands:
             return SandboxCapability.NETWORK_EGRESS
         if sub in profile.read_only_git_subcommands:
@@ -246,15 +263,23 @@ def validate_command_against_profile(argv: Sequence[str], profile: SandboxProfil
 
     args = [str(a) for a in argv[1:]]
     if stem in ("python", "python3") and not profile.allow_inline_python_code:
-        if any(a == "-c" or a.startswith("-c") for a in args):
-            raise SandboxViolationError(
-                "Inline Python execution ('python -c') is disabled by SandboxProfile(allow_inline_python_code=False)."
-            )
+        for a in args:
+            if a == "--":
+                break
+            if a == "-c" or a.startswith("-c"):
+                raise SandboxViolationError(
+                    "Inline Python execution ('python -c') is disabled by SandboxProfile(allow_inline_python_code=False)."
+                )
+            if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+                raise SandboxViolationError(
+                    f"Inline Python short-flag cluster '{a}' is disabled by SandboxProfile(allow_inline_python_code=False)."
+                )
 
     for arg in args:
         lowered = arg.lower()
         for denied in profile.denied_arg_tokens:
-            if lowered == denied.lower():
+            d_low = denied.lower()
+            if lowered == d_low or (d_low.startswith("--") and lowered.startswith(d_low + "=")):
                 raise SandboxViolationError(
                     f"Command argument '{arg}' is blocked by sandbox denied_arg_tokens."
                 )
@@ -388,6 +413,15 @@ class LocalJailedSandboxDriver(SandboxDriverPort):
             else "."
         )
         lowered_rel = rel_posix.lower()
+        basename_low = resolved.name.lower()
+        if (
+            basename_low.startswith(".env.")
+            or basename_low in ("id_ed25519", "id_ecdsa", "id_dsa")
+            or basename_low.endswith((".pem", ".key"))
+        ):
+            raise SandboxViolationError(
+                f"Access to secret/key file '{rel_posix}' is denied by sandbox policy."
+            )
         for prot in self._profile.protected_relpaths:
             p_norm = prot.strip("/").lower()
             if (
@@ -434,7 +468,8 @@ class LocalJailedSandboxDriver(SandboxDriverPort):
         target = self.resolve_jailed_path(rel_path, for_write=False)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"Sandbox file '{rel_path}' not found.")
-        cap = max(1, int(max_bytes or self._profile.max_file_bytes))
+        requested = int(max_bytes) if max_bytes is not None else self._profile.max_file_bytes
+        cap = max(1, min(requested, int(self._profile.max_file_bytes)))
         with target.open("rb") as fh:
             raw = fh.read(cap + 1)
         truncated = len(raw) > cap
@@ -463,8 +498,12 @@ class LocalJailedSandboxDriver(SandboxDriverPort):
             )
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_target = target.parent / f".tmp_{uuid.uuid4().hex[:10]}_{target.name}"
-        tmp_target.write_bytes(encoded)
-        tmp_target.replace(target)
+        try:
+            tmp_target.write_bytes(encoded)
+            tmp_target.replace(target)
+        except Exception:
+            tmp_target.unlink(missing_ok=True)
+            raise
         rel_norm = target.relative_to(self._root).as_posix()
         return SandboxFileWriteResult(
             relative_path=rel_norm,
@@ -485,11 +524,12 @@ class LocalJailedSandboxDriver(SandboxDriverPort):
         target = self.resolve_jailed_path(rel_path, for_write=True)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"Sandbox file '{rel_path}' not found.")
-        raw_bytes = target.read_bytes()
-        if len(raw_bytes) > self._profile.max_file_bytes:
+        file_size = target.stat().st_size
+        if file_size > self._profile.max_file_bytes:
             raise SandboxViolationError(
-                f"File '{rel_path}' ({len(raw_bytes)} bytes) exceeds sandbox max_file_bytes ({self._profile.max_file_bytes})."
+                f"File '{rel_path}' ({file_size} bytes) exceeds sandbox max_file_bytes ({self._profile.max_file_bytes})."
             )
+        raw_bytes = target.read_bytes()
         original = raw_bytes.decode("utf-8")
         occurrences = original.count(target_text)
         if occurrences == 0:
@@ -512,8 +552,12 @@ class LocalJailedSandboxDriver(SandboxDriverPort):
                 f"Edited payload ({len(encoded)} bytes) exceeds sandbox max_file_bytes ({self._profile.max_file_bytes})."
             )
         tmp_target = target.parent / f".tmp_{uuid.uuid4().hex[:10]}_{target.name}"
-        tmp_target.write_bytes(encoded)
-        tmp_target.replace(target)
+        try:
+            tmp_target.write_bytes(encoded)
+            tmp_target.replace(target)
+        except Exception:
+            tmp_target.unlink(missing_ok=True)
+            raise
         rel_norm = target.relative_to(self._root).as_posix()
         return SandboxFileEditResult(
             relative_path=rel_norm,
@@ -623,7 +667,8 @@ class LocalJailedSandboxDriver(SandboxDriverPort):
             raise NotADirectoryError(f"Sandbox cwd '{cwd_rel}' is not a directory.")
 
         clean_argv = [str(a) for a in argv]
-        eff_timeout = max(0.1, float(timeout_seconds or self._profile.timeout_seconds))
+        req_timeout = float(timeout_seconds) if timeout_seconds is not None else float(self._profile.timeout_seconds)
+        eff_timeout = max(0.1, min(req_timeout, float(self._profile.timeout_seconds)))
         cap = max(64, int(self._profile.max_output_bytes))
         env = self._build_scrubbed_env()
 
@@ -713,6 +758,7 @@ class DockerContainerSandboxDriver(SandboxDriverPort):
             "docker",
             "run",
             "--rm",
+            "--user=10001:10001",
             f"--network={net_flag}",
             "--read-only",
             "--cap-drop=ALL",
@@ -786,9 +832,12 @@ class DockerContainerSandboxDriver(SandboxDriverPort):
             raise RuntimeError(
                 "DockerContainerSandboxDriver requires the 'docker' binary on PATH; refusing silent fallback to host execution."
             )
+        container_name = f"adk_sbx_{uuid.uuid4().hex[:12]}"
         docker_cmd = self.build_docker_argv(argv, cwd_rel=cwd_rel)
         docker_cmd[0] = docker_bin
-        eff_timeout = max(0.5, float(timeout_seconds or self.profile.timeout_seconds))
+        docker_cmd.insert(3, f"--name={container_name}")
+        req_timeout = float(timeout_seconds) if timeout_seconds is not None else float(self.profile.timeout_seconds)
+        eff_timeout = max(0.5, min(req_timeout, float(self.profile.timeout_seconds)))
         cap = max(64, int(self.profile.max_output_bytes))
         t0 = time.perf_counter()
         proc = await asyncio.create_subprocess_exec(
@@ -803,6 +852,15 @@ class DockerContainerSandboxDriver(SandboxDriverPort):
             timed_out = True
             proc.kill()
             raw_out, raw_err = await proc.communicate()
+            rm_proc = await asyncio.create_subprocess_exec(
+                docker_bin,
+                "rm",
+                "-f",
+                container_name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await rm_proc.wait()
 
         return SandboxCommandResult(
             argv=[str(a) for a in argv],
@@ -941,10 +999,13 @@ class SandboxPermissionGate:
         if decision is None:
             decision = self.policy.capability_rules.get(capability, PolicyDecision.REQUIRE_HITL)
 
-        # Webhook-only principals may never directly write files or execute commands
+        # Untrusted webhook-ingested turns (without operator/admin privilege) may never directly write files, run mutating commands, or egress network
         if (
             principal is not None
-            and principal.roles == frozenset({HarnessRole.WEBHOOK_INGEST})
+            and HarnessRole.WEBHOOK_INGEST in principal.roles
+            and not principal.has_any_role(
+                (HarnessRole.TENANT_OPERATOR, HarnessRole.PLATFORM_ADMIN)
+            )
             and capability
             in (
                 SandboxCapability.FILESYSTEM_WRITE,

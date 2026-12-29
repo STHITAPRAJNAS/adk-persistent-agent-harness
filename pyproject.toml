@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "adk-persistent-agent-harness"
-version = "0.4.0"
+version = "0.5.0"
 description = "Enterprise Persistent Agent & Multi-Agent Orchestration Harness for Google ADK (Goals, Shift Ledger, Independent Verifier, Durable Schedules/Heartbeats, HITL, Auto-Recovery, Dynamic A2A & MCP Registries, Multi-Surface Watch Mode, OpenTelemetry/Prometheus, and Composite Memory)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -82,7 +82,7 @@ packages = ["src/adk_persistent_harness"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-pythonpath = ["src", "../adk-memory-platform/src"]
+pythonpath = ["src"]
 testpaths = ["tests"]
 filterwarnings = [
     "ignore::UserWarning",

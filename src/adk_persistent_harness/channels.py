@@ -14,10 +14,12 @@ from .models import (
     InboundChannelEventRecord,
     OutboundDeliveryRecord,
 )
+from .registries import validate_outbound_endpoint_url
 from .scheduler import QUIET_TOKEN, is_quiet_response
 from .security import (
     HarnessAuthorizationError,
     HarnessPrincipal,
+    get_current_harness_principal,
     principal_context,
     verify_webhook_hmac_sha256,
 )
@@ -41,12 +43,14 @@ class ExternalChannelGateway:
         *,
         store: ControlPlaneStorePort,
         agent_dispatch_fn: ChannelAgentDispatchFn,
+        require_auth: bool = False,
         telemetry: HarnessTelemetry | None = None,
         secret_resolver: Callable[[str], str | None] | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.store = store
         self.agent_dispatch_fn = agent_dispatch_fn
+        self.require_auth = require_auth
         self.telemetry = telemetry
         self.secret_resolver = secret_resolver or os.environ.get
         self._external_http_client = http_client
@@ -82,6 +86,16 @@ class ExternalChannelGateway:
                 timestamp_header=timestamp_header or "",
                 signature_header=signature_header or "",
                 now_epoch=now_epoch,
+            )
+        elif self.require_auth:
+            caller = get_current_harness_principal()
+            if caller is None:
+                raise HarnessAuthorizationError(
+                    f"Channel '{channel_id}' has no HMAC signing_secret_env; authenticated Bearer JWT is required."
+                )
+            caller.assert_roles((HarnessRole.WEBHOOK_INGEST, HarnessRole.TENANT_OPERATOR))
+            caller.assert_tenant_and_app(
+                app_name=channel.app_name, requested_tenant_id=channel.tenant_id
             )
 
         inbound = InboundChannelEventRecord(
@@ -204,6 +218,9 @@ class ExternalChannelGateway:
                     headers = self.telemetry.inject_trace_headers(headers)
                 attempt = item.attempt_count + 1
                 try:
+                    validate_outbound_endpoint_url(
+                        item.webhook_url, field_name="webhook_url"
+                    )
                     resp = await client.post(
                         item.webhook_url, json=item.payload, headers=headers
                     )

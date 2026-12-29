@@ -15,6 +15,7 @@
       "agent_name": "threat_research_a2a",
       "description": "Remote A2A specialist for CVE-2026-4412 & FinReg FX threat analysis",
       "agent_card_url": "http://threat-research-a2a.adk-harness.svc.cluster.local/.well-known/agent-card.json",
+      "allow_internal_http": true,
       "skills": ["cve_analysis", "finreg_guidance"],
       "timeout_seconds": 60.0,
       "max_hop_budget": 3
@@ -23,6 +24,7 @@
       "agent_name": "compliance_auditor_a2a",
       "description": "Remote A2A specialist for PCI-DSS 4.0 and SOX 404 settlement attestation",
       "agent_card_url": "http://compliance-auditor-a2a.adk-harness.svc.cluster.local/.well-known/agent-card.json",
+      "allow_internal_http": true,
       "skills": ["pci_dss_4", "sox_404_attestation"],
       "timeout_seconds": 60.0,
       "max_hop_budget": 3

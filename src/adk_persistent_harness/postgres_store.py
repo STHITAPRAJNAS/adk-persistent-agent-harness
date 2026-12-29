@@ -145,6 +145,22 @@ CREATE TABLE IF NOT EXISTS harness_a2a_tasks (
     updated_at_epoch DOUBLE PRECISION NOT NULL,
     task_proto_json JSONB NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_pg_harness_goals_tenant_status
+    ON harness_goals (tenant_id, app_name, status, priority DESC, updated_at_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_harness_tasks_ready
+    ON harness_tasks (tenant_id, app_name, status, next_run_epoch ASC, priority DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_harness_tasks_leases
+    ON harness_tasks (status, lease_expires_epoch ASC);
+CREATE INDEX IF NOT EXISTS idx_pg_harness_tasks_goal
+    ON harness_tasks (tenant_id, goal_id);
+CREATE INDEX IF NOT EXISTS idx_pg_harness_ledger_scope
+    ON harness_progress_ledger (tenant_id, app_name, created_at_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_harness_schedules_due
+    ON harness_schedules (enabled, next_fire_epoch ASC);
+CREATE INDEX IF NOT EXISTS idx_pg_harness_hitl_sla
+    ON harness_hitl_tickets (status, sla_expires_epoch ASC);
+CREATE INDEX IF NOT EXISTS idx_pg_harness_outbound_due
+    ON harness_outbound_deliveries (status, next_attempt_epoch ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_harness_a2a_ctx
     ON harness_a2a_tasks (tenant_id, context_id, updated_at_epoch DESC);
 
@@ -214,7 +230,9 @@ class DurablePostgresControlStore(ControlPlaneStorePort):
         )
         if self.apply_ddl_on_init:
             async with self._pool.acquire() as conn:
-                await conn.execute(POSTGRES_RLS_DDL)
+                async with conn.transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock(9942102026)")
+                    await conn.execute(POSTGRES_RLS_DDL)
 
     async def _get_pool(self) -> asyncpg.Pool:
         if self._pool is None:
@@ -774,18 +792,27 @@ class DurablePostgresControlStore(ControlPlaneStorePort):
         return PaginatedList[ScheduleRecord](items=sliced, limit=eff_limit, truncated=truncated)
 
     async def list_due_schedules(
-        self, *, now_epoch: float | None = None, limit: int = 50
+        self,
+        *,
+        tenant_id: str = "*",
+        now_epoch: float | None = None,
+        limit: int = 50,
     ) -> PaginatedList[ScheduleRecord]:
         pool = await self._get_pool()
         eff_limit = max(1, int(limit))
         now = float(now_epoch if now_epoch is not None else time.time())
+        clauses = ["enabled = TRUE", "next_fire_epoch <= $1"]
+        args: list[Any] = [now]
+        if tenant_id != "*":
+            args.append(tenant_id)
+            clauses.append(f"tenant_id = ${len(args)}")
+        args.append(eff_limit + 1)
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute("SELECT set_config('app.tenant_id', '*', true)")
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
                 rows = await conn.fetch(
-                    "SELECT payload_json FROM harness_schedules WHERE enabled = TRUE AND next_fire_epoch <= $1 ORDER BY next_fire_epoch ASC LIMIT $2",
-                    now,
-                    eff_limit + 1,
+                    f"SELECT payload_json FROM harness_schedules WHERE {' AND '.join(clauses)} ORDER BY next_fire_epoch ASC LIMIT ${len(args)}",
+                    *args,
                 )
         sliced, truncated = _paginate(
             [self._parse_json(ScheduleRecord, r["payload_json"]) for r in rows], eff_limit
@@ -946,18 +973,27 @@ class DurablePostgresControlStore(ControlPlaneStorePort):
         return PaginatedList[HitlTicketRecord](items=sliced, limit=eff_limit, truncated=truncated)
 
     async def expire_overdue_hitl_tickets(
-        self, *, now_epoch: float | None = None, limit: int = 50
+        self,
+        *,
+        tenant_id: str = "*",
+        now_epoch: float | None = None,
+        limit: int = 50,
     ) -> list[HitlTicketRecord]:
         pool = await self._get_pool()
         now = float(now_epoch if now_epoch is not None else time.time())
         expired: list[HitlTicketRecord] = []
+        clauses = ["status = 'PENDING'", "sla_expires_epoch <= $1"]
+        args: list[Any] = [now]
+        if tenant_id != "*":
+            args.append(tenant_id)
+            clauses.append(f"tenant_id = ${len(args)}")
+        args.append(max(1, int(limit)))
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute("SELECT set_config('app.tenant_id', '*', true)")
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
                 rows = await conn.fetch(
-                    "SELECT payload_json FROM harness_hitl_tickets WHERE status = 'PENDING' AND sla_expires_epoch <= $1 FOR UPDATE SKIP LOCKED LIMIT $2",
-                    now,
-                    max(1, int(limit)),
+                    f"SELECT payload_json FROM harness_hitl_tickets WHERE {' AND '.join(clauses)} FOR UPDATE SKIP LOCKED LIMIT ${len(args)}",
+                    *args,
                 )
                 for r in rows:
                     rec = self._parse_json(HitlTicketRecord, r["payload_json"])
@@ -1560,11 +1596,18 @@ class DurablePostgresA2aTaskStore(TaskStore):
         self.min_pool_size = min_pool_size
         self.max_pool_size = max_pool_size
         self.apply_ddl_on_init = apply_ddl_on_init
+        self.require_auth = False
         self._pool: asyncpg.Pool | None = None
 
     def _effective_tenant(self) -> str:
+        from .security import HarnessAuthorizationError
+
         principal = get_current_harness_principal()
-        if principal is not None and principal.tenant_id != "*":
+        if principal is None:
+            if self.require_auth:
+                raise HarnessAuthorizationError("Authentication required for Postgres A2A TaskStore.")
+            return self.default_tenant_id
+        if principal.tenant_id != "*":
             return principal.tenant_id
         return self.default_tenant_id
 
@@ -1578,7 +1621,9 @@ class DurablePostgresA2aTaskStore(TaskStore):
         )
         if self.apply_ddl_on_init:
             async with self._pool.acquire() as conn:
-                await conn.execute(POSTGRES_RLS_DDL)
+                async with conn.transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock(9942102026)")
+                    await conn.execute(POSTGRES_RLS_DDL)
 
     async def _get_pool(self) -> asyncpg.Pool:
         if self._pool is None:

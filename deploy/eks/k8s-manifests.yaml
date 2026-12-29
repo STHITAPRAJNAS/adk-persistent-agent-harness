@@ -21,12 +21,14 @@ data:
   HARNESS_BACKEND: "postgres"
   HARNESS_EXECUTION_MODE: "hybrid"
   HARNESS_PERMISSION_POLICY: "strict_enterprise"
+  HARNESS_ALLOW_STDIO_MCP: "false"
   HARNESS_LOG_FORMAT: "json"
   HARNESS_SKILLS_DIRS: "/app/skills"
   HARNESS_WORKSPACE_ROOT: "/workspace"
   HARNESS_DOMAIN_BUNDLES: "/app/domains/fintech_secops_domain.json"
 ---
-# Populate via AWS Secrets Manager + ExternalSecrets Operator or Secrets Store CSI Driver in production
+# Intentionally <16 chars so unpopulated kubectl apply fails startup validation loudly;
+# populate via AWS Secrets Manager + ExternalSecrets Operator or Secrets Store CSI Driver in production.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -34,8 +36,8 @@ metadata:
   namespace: adk-harness
 type: Opaque
 stringData:
-  HARNESS_POSTGRES_DSN: "postgresql://harness_app:REPLACE_VIA_EXTERNAL_SECRET@aurora-pg.cluster-example.us-east-1.rds.amazonaws.com:5432/adk_harness?sslmode=require"
-  HARNESS_JWT_SECRET: "REPLACE_WITH_32_BYTE_HIGH_ENTROPY_SECRET_FROM_AWS_SM"
+  HARNESS_POSTGRES_DSN: "postgresql://harness_rls_app:REPLACE_VIA_AWS_SM@aurora-pg.cluster-example.us-east-1.rds.amazonaws.com:5432/adk_harness?sslmode=require"
+  HARNESS_JWT_SECRET: "SET_VIA_AWS_SM"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -63,6 +65,7 @@ spec:
         prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: adk-harness-sa
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true
@@ -162,12 +165,15 @@ spec:
         prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: adk-harness-sa
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: harness-worker
           image: 111122223333.dkr.ecr.us-east-1.amazonaws.com/adk-persistent-harness:0.4.0
@@ -207,6 +213,16 @@ spec:
               port: metrics
             initialDelaySeconds: 10
             periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["python", "-c", "import time; time.sleep(5)"]
           volumeMounts:
             - name: tmp-vol
               mountPath: /tmp

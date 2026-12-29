@@ -5,6 +5,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import re
 import time
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 import uuid
@@ -125,6 +126,56 @@ class HarnessPrincipal:
         )
 
 
+_SAFE_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
+_FORBIDDEN_SERVER_SECRET_ENV_EXACT = frozenset(
+    {
+        "HARNESS_JWT_SECRET",
+        "HARNESS_POSTGRES_DSN",
+        "HARNESS_STDIO_JWT",
+        "DATABASE_URL",
+        "PGPASSWORD",
+        "POSTGRES_PASSWORD",
+        "REDIS_URL",
+        "REDIS_PASSWORD",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "FIREBASE_TOKEN",
+    }
+)
+_FORBIDDEN_SERVER_SECRET_ENV_PREFIXES = (
+    "HARNESS_JWT_",
+    "HARNESS_POSTGRES_",
+    "POSTGRES_",
+    "AWS_SECRET_",
+)
+
+
+def validate_safe_peer_env_key(env_key: str) -> str:
+    """
+    Validates environment variable names referenced by tenant-registered peers
+    (`auth_header_env`, `env_keys`, `signing_secret_env`) so internal control-plane
+    secrets (`HARNESS_JWT_SECRET`, `HARNESS_POSTGRES_DSN`, cloud IAM keys) can never
+    be exfiltrated to downstream MCP processes or A2A endpoints.
+    """
+    clean = env_key.strip()
+    if not _SAFE_ENV_NAME_RE.match(clean):
+        raise ValueError(
+            f"Invalid environment variable key '{env_key}': must match uppercase [A-Z][A-Z0-9_]*."
+        )
+    if clean in _FORBIDDEN_SERVER_SECRET_ENV_EXACT or any(
+        clean.startswith(pref) for pref in _FORBIDDEN_SERVER_SECRET_ENV_PREFIXES
+    ):
+        raise HarnessAuthorizationError(
+            f"Environment variable '{clean}' is a protected control-plane/cloud secret and cannot be bound to peer configs."
+        )
+    return clean
+
+
 @dataclass(frozen=True)
 class HarnessSecurityConfig:
     require_auth: bool = True
@@ -133,6 +184,7 @@ class HarnessSecurityConfig:
     jwt_audience: str = "adk-persistent-harness"
     local_dev_tenant_id: str = "local"
     local_dev_subject: str = "local-dev-operator"
+    allow_stdio_mcp_registration: bool = True
 
     def validate_startup(self) -> None:
         if self.require_auth and (not self.jwt_secret or len(self.jwt_secret) < 16):

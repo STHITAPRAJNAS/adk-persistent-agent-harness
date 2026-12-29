@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import inspect
 import logging
+import math
 import time
 from typing import Any, Awaitable, Callable, Sequence
 
@@ -198,7 +199,7 @@ class AutoSchedulePlanner:
 
         specs: list[PlannedScheduleSpec] = []
         has_goal_monitor = any(
-            s.enabled
+            (s.enabled or s.locked_by_human)
             and s.goal_id == goal.goal_id
             and s.trigger_kind in (TriggerKind.HEARTBEAT, TriggerKind.CRON, TriggerKind.INTERVAL)
             for s in existing_schedules
@@ -230,10 +231,15 @@ class AutoSchedulePlanner:
                     base_iv, max_iv = 3600.0, 14400.0
 
                 raw_sla_min = goal.metadata.get("sla_minutes")
-                if raw_sla_min is not None and float(raw_sla_min) > 0:
-                    sla_quarter = max(60.0, (float(raw_sla_min) * 60.0) / 4.0)
-                    base_iv = min(base_iv, sla_quarter)
-                    max_iv = max(base_iv * 2.0, min(max_iv, float(raw_sla_min) * 60.0))
+                if raw_sla_min is not None:
+                    try:
+                        sla_val = float(raw_sla_min)
+                    except (TypeError, ValueError):
+                        sla_val = 0.0
+                    if math.isfinite(sla_val) and sla_val > 0:
+                        sla_quarter = max(60.0, (sla_val * 60.0) / 4.0)
+                        base_iv = min(base_iv, sla_quarter)
+                        max_iv = max(base_iv * 2.0, min(max_iv, sla_val * 60.0))
 
                 has_urgent_wait = any(
                     t.status in (TaskStatus.WAITING_APPROVAL, TaskStatus.RETRY_SCHEDULED)
@@ -266,7 +272,7 @@ class AutoSchedulePlanner:
                 )
 
         has_dream = any(
-            s.enabled and s.trigger_kind == TriggerKind.AUTO_DREAM
+            (s.enabled or s.locked_by_human) and s.trigger_kind == TriggerKind.AUTO_DREAM
             for s in existing_schedules
         )
         wants_dream = len(tasks) >= 2 or bool(goal.metadata.get("enable_auto_dream"))
@@ -355,9 +361,13 @@ class PersistentSchedulerDaemon:
             except asyncio.TimeoutError:
                 pass
 
-    async def tick_once(self, *, now_epoch: float | None = None) -> list[dict[str, Any]]:
+    async def tick_once(
+        self, *, tenant_id: str = "*", now_epoch: float | None = None
+    ) -> list[dict[str, Any]]:
         now = float(now_epoch if now_epoch is not None else time.time())
-        due_page = await self.store.list_due_schedules(now_epoch=now, limit=50)
+        due_page = await self.store.list_due_schedules(
+            tenant_id=tenant_id, now_epoch=now, limit=50
+        )
         outcomes: list[dict[str, Any]] = []
 
         for sched in due_page.items:
@@ -397,8 +407,22 @@ class PersistentSchedulerDaemon:
                 # Another worker replica claimed this schedule revision first
                 continue
 
-            outcome = await self._execute_claimed_schedule(claimed, now=now)
-            outcomes.append(outcome)
+            try:
+                outcome = await self._execute_claimed_schedule(claimed, now=now)
+                outcomes.append(outcome)
+            except Exception as exc:
+                logger.exception(
+                    "Execution error on claimed schedule '%s': %s",
+                    claimed.schedule_id,
+                    exc,
+                )
+                outcomes.append(
+                    {
+                        "schedule_id": claimed.schedule_id,
+                        "status": "execution_error",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
         return outcomes
 
     async def _execute_claimed_schedule(
@@ -415,32 +439,68 @@ class PersistentSchedulerDaemon:
             if not should_fire:
                 return {"schedule_id": sched.schedule_id, "status": "condition_false"}
 
+        # Scheduled agent turns run strictly with AGENT_CALLER (never TENANT_OPERATOR / HUMAN_APPROVER)
+        # so agent-created schedules cannot escalate privileges to mutate locked_by_human schedules or approve HITL.
         scheduler_principal = HarnessPrincipal(
             subject=f"scheduler:{sched.schedule_id}",
             tenant_id=sched.tenant_id,
-            roles=frozenset({HarnessRole.TENANT_OPERATOR, HarnessRole.AGENT_CALLER}),
+            roles=frozenset({HarnessRole.AGENT_CALLER}),
             allowed_apps=frozenset({sched.app_name}),
         )
 
+        async def _cas_merge_schedule_runtime_updates(
+            base_sched: ScheduleRecord, updates: dict[str, Any]
+        ) -> None:
+            from .security import StaleControlRevisionError
+
+            try:
+                await self.store.upsert_schedule(
+                    base_sched.model_copy(deep=True, update=updates),
+                    expected_revision=base_sched.revision,
+                )
+            except StaleControlRevisionError:
+                live = await self.store.get_schedule(
+                    base_sched.tenant_id, base_sched.schedule_id
+                )
+                # If deleted or concurrently disabled/locked by a human operator, never overwrite or resurrect
+                if live is None:
+                    return
+                safe_updates = {
+                    k: v
+                    for k, v in updates.items()
+                    if k == "last_outcome_summary" or (live.enabled and k != "enabled")
+                }
+                if not safe_updates:
+                    return
+                try:
+                    await self.store.upsert_schedule(
+                        live.model_copy(deep=True, update=safe_updates),
+                        expected_revision=live.revision,
+                    )
+                except StaleControlRevisionError:
+                    pass
+
         with principal_context(scheduler_principal):
-            if sched.goal_id and (sched.auto_retire_on_goal_complete or sched.auto_managed):
+            if (
+                sched.goal_id
+                and not sched.locked_by_human
+                and sched.auto_retire_on_goal_complete
+            ):
                 pre_goal = await self.store.get_goal(sched.tenant_id, sched.goal_id)
                 if pre_goal is not None and pre_goal.status in (
                     GoalStatus.COMPLETED,
                     GoalStatus.FAILED,
                 ):
-                    await self.store.upsert_schedule(
-                        sched.model_copy(
-                            deep=True,
-                            update={
-                                "enabled": False,
-                                "last_outcome_summary": f"auto_retired:{pre_goal.status.value}",
-                            },
-                        )
+                    await _cas_merge_schedule_runtime_updates(
+                        sched,
+                        {
+                            "enabled": False,
+                            "last_outcome_summary": f"auto_retired:{pre_goal.status.value}",
+                        },
                     )
                     return {
                         "schedule_id": sched.schedule_id,
-                        "status": "auto_retired_goal_complete",
+                        "status": f"auto_retired_goal_{pre_goal.status.value.lower()}",
                         "quiet": True,
                         "notified_channels": 0,
                     }
@@ -452,8 +512,8 @@ class PersistentSchedulerDaemon:
                     app_name=sched.app_name, tenant_id=sched.tenant_id, wait=True
                 )
                 summary = f"auto_dream_completed:{rep.get('triggered_by', 'scheduler')}"
-                await self.store.upsert_schedule(
-                    sched.model_copy(deep=True, update={"last_outcome_summary": summary})
+                await _cas_merge_schedule_runtime_updates(
+                    sched, {"last_outcome_summary": summary}
                 )
                 return {"schedule_id": sched.schedule_id, "status": "dream_completed", "report": rep}
 
@@ -461,11 +521,17 @@ class PersistentSchedulerDaemon:
             quiet = sched.quiet_if_noop and is_quiet_response(reply_text)
 
             if sched.goal_id:
+                from .security import StaleControlRevisionError
+
                 goal = await self.store.get_goal(sched.tenant_id, sched.goal_id)
                 if goal is not None:
-                    await self.store.upsert_goal(
-                        goal.model_copy(deep=True, update={"last_heartbeat_epoch": now})
-                    )
+                    try:
+                        await self.store.upsert_goal(
+                            goal.model_copy(deep=True, update={"last_heartbeat_epoch": now}),
+                            expected_revision=goal.revision,
+                        )
+                    except StaleControlRevisionError:
+                        pass
 
             sched_updates: dict[str, Any] = {
                 "last_outcome_summary": "[quiet]" if quiet else reply_text[:500],
@@ -497,9 +563,7 @@ class PersistentSchedulerDaemon:
                     }
                 )
 
-            await self.store.upsert_schedule(
-                sched.model_copy(deep=True, update=sched_updates)
-            )
+            await _cas_merge_schedule_runtime_updates(sched, sched_updates)
 
             if self.telemetry is not None:
                 self.telemetry.metrics.inc_counter(

@@ -206,7 +206,7 @@ class TaskRecord(BaseModel):
     acceptance_criteria: list[str] = Field(default_factory=list)
     status: TaskStatus = TaskStatus.READY
     priority: int = Field(default=5, ge=1, le=10)
-    attempt_count: int = 0
+    attempt_count: int = Field(default=0, ge=0)
     max_attempts: int = Field(default=3, ge=1, le=20)
     next_run_epoch: float = Field(default_factory=_utc_epoch)
     lease_owner: str | None = None
@@ -254,7 +254,7 @@ class ScheduleRecord(BaseModel):
     name: str
     trigger_kind: TriggerKind
     cron_expr: str | None = None
-    interval_seconds: float | None = None
+    interval_seconds: float | None = Field(default=None, gt=0.0)
     run_at_epoch: float | None = None
     condition_key: str | None = None
     goal_id: str | None = None
@@ -267,15 +267,15 @@ class ScheduleRecord(BaseModel):
     locked_by_human: bool = False
     auto_retire_on_goal_complete: bool = False
     adaptive_backoff_enabled: bool = False
-    base_interval_seconds: float | None = None
-    max_interval_seconds: float | None = None
-    consecutive_quiet_fires: int = 0
+    base_interval_seconds: float | None = Field(default=None, gt=0.0)
+    max_interval_seconds: float | None = Field(default=None, gt=0.0)
+    consecutive_quiet_fires: int = Field(default=0, ge=0)
     enabled: bool = True
     next_fire_epoch: float = Field(default_factory=_utc_epoch)
     last_fired_epoch: float | None = None
     last_outcome_summary: str | None = None
-    fire_count: int = 0
-    revision: int = 1
+    fire_count: int = Field(default=0, ge=0)
+    revision: int = Field(default=1, ge=0)
     created_at_epoch: float = Field(default_factory=_utc_epoch)
 
 
@@ -284,6 +284,7 @@ class HitlTicketRecord(BaseModel):
     tenant_id: str
     app_name: str
     user_id: str
+    domain_id: str | None = None
     session_id: str
     invocation_id: str | None = None
     function_call_id: str
@@ -312,6 +313,7 @@ class RegisteredA2aAgentRecord(BaseModel):
     rpc_url: str | None = None
     skills: list[str] = Field(default_factory=list)
     auth_header_env: str | None = None
+    allow_internal_http: bool = False
     timeout_seconds: float = Field(default=120.0, gt=0.0)
     max_hop_budget: int = Field(default=4, ge=1, le=16)
     enabled: bool = True
@@ -381,8 +383,8 @@ class OutboundDeliveryRecord(BaseModel):
     thread_ref: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
     status: DeliveryStatus = DeliveryStatus.PENDING
-    attempt_count: int = 0
-    max_attempts: int = 3
+    attempt_count: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=3, ge=1)
     next_attempt_epoch: float = Field(default_factory=_utc_epoch)
     last_error: str | None = None
     created_at_epoch: float = Field(default_factory=_utc_epoch)

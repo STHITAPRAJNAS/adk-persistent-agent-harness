@@ -178,18 +178,36 @@ class TaskRecoverySupervisor:
                 )
             return saved
 
+        from .security import StaleControlRevisionError
+
         dlq_reason = (
             f"Non-retryable failure ({category.value}): {err_msg}"
             if category in _NON_RETRYABLE_CATEGORIES
             else f"Exhausted {task.attempt_count}/{task.max_attempts} attempts ({category.value}): {err_msg}"
         )
-        escalation_ticket_id: str | None = task.hitl_ticket_id
+        # Perform atomic CAS transition to DEAD_LETTER first so losing multi-pod races
+        # never leave orphaned pending HITL tickets in the database.
+        dead_task = task.model_copy(
+            deep=True,
+            update={
+                "status": TaskStatus.DEAD_LETTER,
+                "lease_owner": None,
+                "lease_expires_epoch": None,
+                "last_error": err_msg,
+                "failure_category": category,
+                "dead_letter_reason": dlq_reason,
+                "checkpoint": ckpt,
+            },
+        )
+        saved_dead = await self.store.upsert_task(dead_task, expected_revision=task.revision)
+
         if escalate_to_hitl_on_dlq:
             ticket = await self.store.upsert_hitl_ticket(
                 HitlTicketRecord(
                     tenant_id=task.tenant_id,
                     app_name=task.app_name,
                     user_id=task.user_id,
+                    domain_id=task.domain_id,
                     session_id=f"recovery_{task.task_id}",
                     function_call_id=f"fc_dlq_{task.task_id}",
                     tool_name="recover_dead_letter_task",
@@ -205,35 +223,32 @@ class TaskRecoverySupervisor:
                     task_id=task.task_id,
                 )
             )
-            escalation_ticket_id = ticket.ticket_id
-
-        dead_task = task.model_copy(
-            deep=True,
-            update={
-                "status": TaskStatus.DEAD_LETTER,
-                "lease_owner": None,
-                "lease_expires_epoch": None,
-                "last_error": err_msg,
-                "failure_category": category,
-                "dead_letter_reason": dlq_reason,
-                "hitl_ticket_id": escalation_ticket_id,
-                "checkpoint": ckpt,
-            },
-        )
-        saved_dead = await self.store.upsert_task(dead_task, expected_revision=task.revision)
+            try:
+                saved_dead = await self.store.upsert_task(
+                    saved_dead.model_copy(
+                        deep=True, update={"hitl_ticket_id": ticket.ticket_id}
+                    ),
+                    expected_revision=saved_dead.revision,
+                )
+            except StaleControlRevisionError:
+                pass
 
         if task.goal_id:
             goal = await self.store.get_goal(task.tenant_id, task.goal_id)
             if goal is not None and goal.status == GoalStatus.ACTIVE:
-                await self.store.upsert_goal(
-                    goal.model_copy(
-                        deep=True,
-                        update={
-                            "status": GoalStatus.BLOCKED,
-                            "blocker_summary": f"Task {task.task_id} dead-lettered: {dlq_reason}",
-                        },
+                try:
+                    await self.store.upsert_goal(
+                        goal.model_copy(
+                            deep=True,
+                            update={
+                                "status": GoalStatus.BLOCKED,
+                                "blocker_summary": f"Task {task.task_id} dead-lettered: {dlq_reason}",
+                            },
+                        ),
+                        expected_revision=goal.revision,
                     )
-                )
+                except StaleControlRevisionError:
+                    pass
 
         if self.telemetry is not None:
             self.telemetry.metrics.inc_counter(
@@ -244,48 +259,65 @@ class TaskRecoverySupervisor:
         return saved_dead
 
     async def sweep_expired_leases_and_slas(
-        self, *, now_epoch: float | None = None
+        self, *, tenant_id: str = "*", now_epoch: float | None = None
     ) -> dict[str, Any]:
+        from .security import StaleControlRevisionError
+
         now = float(now_epoch if now_epoch is not None else time.time())
-        expired_leases = await self.store.list_expired_lease_tasks(now_epoch=now, limit=50)
+        expired_leases = await self.store.list_expired_lease_tasks(
+            tenant_id=tenant_id, now_epoch=now, limit=50
+        )
         reclaimed_ids: list[str] = []
         for zombie in expired_leases.items:
-            updated = await self.handle_task_failure(
-                zombie,
-                "Worker lease expired prior to completion (crash or hang detected)",
-                category_override=FailureCategory.TRANSIENT,
-                now_epoch=now,
-            )
-            reclaimed_ids.append(updated.task_id)
+            try:
+                updated = await self.handle_task_failure(
+                    zombie,
+                    "Worker lease expired prior to completion (crash or hang detected)",
+                    category_override=FailureCategory.TRANSIENT,
+                    now_epoch=now,
+                )
+                reclaimed_ids.append(updated.task_id)
+            except StaleControlRevisionError:
+                continue
 
-        expired_tickets = await self.store.expire_overdue_hitl_tickets(now_epoch=now, limit=50)
+        expired_tickets = await self.store.expire_overdue_hitl_tickets(
+            tenant_id=tenant_id, now_epoch=now, limit=50
+        )
         expired_ticket_ids: list[str] = []
         for ticket in expired_tickets:
             expired_ticket_ids.append(ticket.ticket_id)
             if ticket.task_id:
                 waiting_task = await self.store.get_task(ticket.tenant_id, ticket.task_id)
                 if waiting_task is not None and waiting_task.status == TaskStatus.WAITING_APPROVAL:
-                    await self.store.upsert_task(
-                        waiting_task.model_copy(
-                            deep=True,
-                            update={
-                                "status": TaskStatus.DEAD_LETTER,
-                                "dead_letter_reason": f"HITL approval ticket {ticket.ticket_id} SLA expired",
-                            },
+                    try:
+                        await self.store.upsert_task(
+                            waiting_task.model_copy(
+                                deep=True,
+                                update={
+                                    "status": TaskStatus.DEAD_LETTER,
+                                    "dead_letter_reason": f"HITL approval ticket {ticket.ticket_id} SLA expired",
+                                },
+                            ),
+                            expected_revision=waiting_task.revision,
                         )
-                    )
+                    except StaleControlRevisionError:
+                        pass
             if ticket.goal_id:
                 goal = await self.store.get_goal(ticket.tenant_id, ticket.goal_id)
                 if goal is not None and goal.status in (GoalStatus.ACTIVE, GoalStatus.WAITING_APPROVAL):
-                    await self.store.upsert_goal(
-                        goal.model_copy(
-                            deep=True,
-                            update={
-                                "status": GoalStatus.BLOCKED,
-                                "blocker_summary": f"Approval ticket {ticket.ticket_id} expired",
-                            },
+                    try:
+                        await self.store.upsert_goal(
+                            goal.model_copy(
+                                deep=True,
+                                update={
+                                    "status": GoalStatus.BLOCKED,
+                                    "blocker_summary": f"Approval ticket {ticket.ticket_id} expired",
+                                },
+                            ),
+                            expected_revision=goal.revision,
                         )
-                    )
+                    except StaleControlRevisionError:
+                        pass
         if self.telemetry is not None and reclaimed_ids:
             self.telemetry.metrics.inc_counter(
                 "adk_harness_zombie_leases_reclaimed_total",

@@ -113,6 +113,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start the FastAPI control-plane, Central MCP (/mcp/), and A2A (/a2a) runtime server",
     )
     serve.add_argument("--host", default=os.environ.get("HARNESS_HOST", "127.0.0.1"), help="Bind host (use 0.0.0.0 in EKS/ECS containers)")
+    serve.add_argument(
+        "--public-host",
+        default=os.environ.get("HARNESS_PUBLIC_HOST"),
+        help="Advertised DNS hostname/IP placed in A2A /.well-known/agent-card.json (defaults to --host)",
+    )
     serve.add_argument("--port", type=int, default=int(os.environ.get("HARNESS_PORT", "8000")), help="Bind port (default: 8000)")
     _add_runtime_args(serve)
 
@@ -537,7 +542,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             start_daemons_on_startup=start_bg,
             mount_a2a=mount_api_surfaces,
             mount_mcp_orchestrator=mount_api_surfaces,
-            a2a_host=args.host,
+            a2a_host=args.public_host or args.host,
             a2a_port=args.port,
         )
         uvicorn.run(app, host=args.host, port=args.port)

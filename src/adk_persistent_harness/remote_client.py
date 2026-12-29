@@ -131,6 +131,20 @@ class RemotePersistentHarnessClient:
             hdrs.update(extra)
         return hdrs
 
+    @staticmethod
+    def _decode_http_response(resp: httpx.Response) -> dict[str, Any]:
+        resp.raise_for_status()
+        ct = (resp.headers.get("content-type") or "").lower()
+        if "text/event-stream" in ct:
+            last_data: dict[str, Any] = {}
+            for line in resp.text.splitlines():
+                if line.startswith("data:"):
+                    raw_d = line[5:].strip()
+                    if raw_d:
+                        last_data = json.loads(raw_d)
+            return last_data
+        return resp.json()
+
     async def _request(
         self,
         method: str,
@@ -145,24 +159,30 @@ class RemotePersistentHarnessClient:
             resp = await self._external_client.request(
                 method, url, json=json_body, headers=headers
             )
-            resp.raise_for_status()
-            return resp.json()
+            return self._decode_http_response(resp)
 
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             resp = await client.request(method, url, json=json_body, headers=headers)
-            resp.raise_for_status()
-            return resp.json()
+            return self._decode_http_response(resp)
 
     # ------------------------------------------------------------------
     # REST & SSE Control Plane
     # ------------------------------------------------------------------
     async def run_turn(
-        self, message: str, *, session_id: str | None = None
+        self,
+        message: str,
+        *,
+        session_id: str | None = None,
+        domain_id: str | None = None,
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
             "/v1/agent/run",
-            json_body={"message": message, "session_id": session_id},
+            json_body={
+                "message": message,
+                "session_id": session_id,
+                "domain_id": domain_id,
+            },
         )
 
     async def stream_turn_sse(
@@ -198,6 +218,8 @@ class RemotePersistentHarnessClient:
         objective: str,
         acceptance_criteria: list[str] | None = None,
         priority: int = 5,
+        domain_id: str | None = None,
+        auto_schedule: bool = False,
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
@@ -207,6 +229,8 @@ class RemotePersistentHarnessClient:
                 "objective": objective,
                 "acceptance_criteria": acceptance_criteria or [],
                 "priority": priority,
+                "domain_id": domain_id,
+                "auto_schedule": auto_schedule,
             },
         )
 
@@ -284,6 +308,9 @@ class RemotePersistentHarnessClient:
             if isinstance(block, dict) and block.get("type") == "text":
                 raw_txt = str(block.get("text") or "").strip()
                 if raw_txt.startswith("{") and raw_txt.endswith("}"):
-                    return json.loads(raw_txt)
+                    try:
+                        return json.loads(raw_txt)
+                    except json.JSONDecodeError:
+                        return {"text": raw_txt}
                 return {"text": raw_txt}
         return dict(result)
